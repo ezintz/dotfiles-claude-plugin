@@ -971,13 +971,24 @@ guard_shell_pipes() {
       *) printf '#guard-opaque-pipe %s %s\n' "$phead" "$shead" ;;
     esac
   done <<EOF
-$(printf '%s\n' "$raw" | awk -F'|' '{
+$(printf '%s\n' "$raw" | awk -F'|' '
+  # A field runs from one `|` to the next, so it also carries whatever else
+  # shares the line: `curl … | bash; echo done` has the sink `bash; echo done`,
+  # which read as bash given a script operand and let the pipe through. The
+  # writer is what follows the last separator before the `|`, the reader what
+  # precedes the first one after it. Redirections hold an `&` that separates
+  # nothing, so they are masked while cutting.
+  function mask(s) { gsub(/>&/, "\001", s); gsub(/&>/, "\002", s); gsub(/<&/, "\003", s); return s }
+  function unmask(s) { gsub("\001", ">\\&", s); gsub("\002", "\\&>", s); gsub("\003", "<\\&", s); return s }
+  function writer(s) { s = mask(s); while (match(s, /[;&(]/)) s = substr(s, RSTART + 1); return unmask(s) }
+  function reader(s) { s = mask(s); sub(/[;&)].*/, "", s); return unmask(s) }
+  {
     prev = ""
     for (i = 1; i <= NF; i++) {
       # An empty field is the gap inside `||`, which is a conditional, not a
       # pipe — reset so `cat f.sh || bash` is not read as `cat f.sh | bash`.
       if ($i == "") { prev = ""; continue }
-      if (prev != "") print prev "\t" $i
+      if (prev != "") print writer(prev) "\t" reader($i)
       prev = $i
     }
   }')
@@ -985,8 +996,10 @@ EOF
   return 0
 }
 
-# guard_sink_reads_stdin <segment> — 0 when this shell invocation takes its
-# script from stdin rather than from a file operand or -c.
+# guard_sink_reads_stdin <segment> — 0 when this shell invocation runs a script
+# it takes from stdin, rather than from a file operand or -c. -s reads stdin
+# whatever follows it, since the words after are the script's arguments; -n
+# and `-o noexec` parse the script and run none of it, in every shell listed.
 guard_sink_reads_stdin() {
   local i n t
   guard_tokenize "$1"
@@ -1004,6 +1017,16 @@ guard_sink_reads_stdin() {
     t="${GUARD_TOKENS[$i]}"
     case "$t" in
       -c) return 1 ;;
+      # Redirections are not operands: `bash 2>&1` still reads the pipe. A bare
+      # operator takes the next word as its file.
+      '>'|'>>'|[0-9]'>'|[0-9]'>>') i=$((i + 2)); continue ;;
+      *'>'*) i=$((i + 1)); continue ;;
+      -o|+o)
+        [ "$t" = -o ] && [ "${GUARD_TOKENS[$((i + 1))]:-}" = noexec ] && return 1
+        i=$((i + 2)); continue ;;
+      --*) i=$((i + 1)); continue ;;
+      -*n*) return 1 ;;
+      -*s*) return 0 ;;
       -*) i=$((i + 1)); continue ;;
       *)  return 1 ;;
     esac
