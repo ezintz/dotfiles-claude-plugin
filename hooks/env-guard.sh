@@ -100,9 +100,14 @@ GUARD_HEREDOC_BODY=''
 GUARD_HEREDOC_CONSUMER=''
 GUARD_HEREDOC_EXPANSIONS=''
 GUARD_HEREDOC_SCRIPTS=''
+# What guard_shell_pipes scans: the raw line, whose quoting it needs, but
+# without heredoc bodies, or prose quoting `curl … | bash` would ask as if it
+# ran. A body a shell consumes is added back below, since that one does run.
+GUARD_PIPE_CMD=$GUARD_RAW_CMD
 case "$GUARD_CMD" in
   *'<<'*)
     GUARD_CMD=$(guard_strip_heredocs "$GUARD_CMD")
+    GUARD_PIPE_CMD=$(guard_strip_heredocs "$GUARD_RAW_CMD")
     # What a body *is* depends on who consumes it (see guard-lib.sh). Both
     # execution walks need a consumer that can run something at all, and one
     # grep answers that for both — see GUARD_HEREDOC_EXEC_RE for why skipping
@@ -111,6 +116,8 @@ case "$GUARD_CMD" in
       # A shell or ssh executes the body line by line, so it is classified as a
       # script and the prompt can name the real target.
       GUARD_HEREDOC_SCRIPTS=$(guard_heredoc_script_bodies "$GUARD_RAW_CMD")
+      GUARD_PIPE_CMD="$GUARD_PIPE_CMD
+$(guard_heredoc_bodies "$GUARD_RAW_CMD" shell)"
       # Another language's interpreter executes it as opaque code; all that can
       # be spotted there is a call into an exec API (guard_heredoc_shells_out).
       GUARD_HEREDOC_BODY=$(guard_heredoc_bodies "$GUARD_RAW_CMD" interp)
@@ -143,7 +150,7 @@ $GUARD_HEREDOC_EXPANSIONS
 $GUARD_HEREDOC_SCRIPTS
 $(guard_script_bodies "$GUARD_ALL_SEGMENTS")
 $(guard_make_recipes "$GUARD_ALL_SEGMENTS")
-$(guard_shell_pipes "$GUARD_RAW_CMD")
+$(guard_shell_pipes "$GUARD_PIPE_CMD")
 $(guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS")"
 
 # A pipeline feeding a shell from a producer whose output cannot be read is a
