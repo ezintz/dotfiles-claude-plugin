@@ -15,7 +15,10 @@ GUARD_BINS='glab'
 GUARD_STYLE='positional'
 
 # Mutating verbs shared across `glab <group> <verb>` subcommands.
-GUARD_DESTRUCTIVE='create|delete|close|reopen|merge|update|approve|unapprove|revoke|rebase|note|comment|subscribe|unsubscribe|todo|set|unset|add|remove|rm|upload|archive|unarchive|transfer|fork|mirror|retry|cancel|run|trigger|play|edit|publish|protect|unprotect|rotate|sync|import|move|reassign|revert|cherry-pick|login|logout'
+# `auth login`/`logout` are absent too: they change a credential on this machine,
+# which the next login undoes, and publish nothing. Gating them made every script
+# that signs in on setup ask each time it was run, or even sourced for its functions.
+GUARD_DESTRUCTIVE='create|delete|close|reopen|merge|update|approve|unapprove|revoke|rebase|note|comment|subscribe|unsubscribe|todo|set|unset|add|remove|rm|upload|archive|unarchive|transfer|fork|mirror|retry|cancel|run|trigger|play|edit|publish|protect|unprotect|rotate|sync|import|move|reassign|revert|cherry-pick'
 # Read verbs — a read verb found before a destructive word wins.
 GUARD_READONLY='list|view|show|status|diff|checkout|download|clone|get|ls|search|lint|trace|logs|version|help|browse|artifact'
 GUARD_BOOLS='--yes|-y|--web|-w|--draft|--wip|--remove-source-branch|--squash|--auto-merge|--fill|--no-editor|--push|--all|--closed|--merged|--opened|--confirm|--force|--verbose|--silent|--recursive'

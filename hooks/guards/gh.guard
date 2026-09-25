@@ -20,7 +20,10 @@ GUARD_STYLE='positional'
 # Mutating verbs shared across `gh <group> <verb>` subcommands. `run` is
 # deliberately absent: it is a *group* name (`gh run list`, `gh run view`), and
 # the one command that uses it as a verb is handled in guard_classify_extra.
-GUARD_DESTRUCTIVE='create|delete|delete-asset|merge|close|reopen|edit|comment|review|ready|rename|archive|unarchive|transfer|sync|fork|upload|set|add|remove|revoke|cancel|rerun|enable|disable|lock|unlock|pin|unpin|develop|update-branch|login|logout|refresh|stop|rebuild'
+# `auth login`/`logout` are absent too: they change a credential on this machine,
+# which the next login undoes, and publish nothing. Gating them made every script
+# that signs in on setup ask each time it was run, or even sourced for its functions.
+GUARD_DESTRUCTIVE='create|delete|delete-asset|merge|close|reopen|edit|comment|review|ready|rename|archive|unarchive|transfer|sync|fork|upload|set|add|remove|revoke|cancel|rerun|enable|disable|lock|unlock|pin|unpin|develop|update-branch|refresh|stop|rebuild'
 # Read verbs — a read verb found before a destructive word wins, so
 # `gh pr checkout feature/delete-old-code` stays a checkout.
 GUARD_READONLY='list|view|status|diff|checks|checkout|download|browse|clone|search|get|ls|watch|logs|version|help'

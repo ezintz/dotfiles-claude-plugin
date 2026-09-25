@@ -153,11 +153,15 @@ $(guard_make_recipes "$GUARD_ALL_SEGMENTS")
 $(guard_shell_pipes "$GUARD_PIPE_CMD")
 $(guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS")"
 
+# A marker counts only at the start of a line, where the helpers print it; the
+# first line is always a segment, which guard_segments keeps marker-free.
+GUARD_NL='
+'
 # A pipeline feeding a shell from a producer whose output cannot be read is a
 # script that runs before anyone has seen it. Not profile-specific, so it is
 # settled here rather than inside the per-profile loop.
 case "$GUARD_ALL_SEGMENTS" in
-  *'#guard-opaque-pipe '*)
+  *"$GUARD_NL"'#guard-opaque-pipe '*)
     GUARD_OPAQUE=$(printf '%s' "$GUARD_ALL_SEGMENTS" \
       | sed -n 's/^#guard-opaque-pipe //p' | head -n1)
     guard_ask "\`${GUARD_OPAQUE%% *}\` output is piped into \`${GUARD_OPAQUE##* }\`: the script runs before it can be read. Explicit user confirmation required." ;;
@@ -167,7 +171,7 @@ esac
 # then executes does not exist yet, so what it will contain cannot be read from
 # the command line either. Settled here for the same reason.
 case "$GUARD_ALL_SEGMENTS" in
-  *'#guard-opaque-write '*)
+  *"$GUARD_NL"'#guard-opaque-write '*)
     GUARD_OPAQUE=$(printf '%s' "$GUARD_ALL_SEGMENTS" \
       | sed -n 's/^#guard-opaque-write //p' | head -n1)
     guard_ask "\`${GUARD_OPAQUE%% *}\` writes \`${GUARD_OPAQUE##* }\`, which this same command then runs: the script's contents cannot be read before it executes. Explicit user confirmation required." ;;

@@ -1894,6 +1894,88 @@ python3 -c 'print((1 + 2)/(3 + 4))'"
   assert_pass 'python3 gen.py > build.log && bash other-deploy.sh'
 }
 
+# `sed '$d' lib.sh > fns.sh; source fns.sh` loads a script's functions without
+# its main line. What it writes is cut from a file on disk plus the sed program
+# on this line, so it is classified as that, and only something guarded asks.
+@test "inline scripts: a script cut from files on disk is classified by them" {
+  local d="$BATS_TEST_TMPDIR"
+  printf '# ⚠️ helpers\nsay() { echo "$1"; }\nmain "$@"\n' > "$d/lib.sh"
+  assert_pass "sed '\$d' lib.sh >| fns.sh; source fns.sh; say hi"
+  assert_pass "head -n 2 $d/lib.sh > \$TMPDIR/fns.sh && . \$TMPDIR/fns.sh"
+  # Relative sources are read from where an earlier cd leaves the command.
+  mkdir -p "$d/sub"
+  printf 'kubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/sub/lib.sh"
+  assert_reason "cd sub && sed '\$d' lib.sh >| fns.sh; bash fns.sh" 'wonka-factory'
+  # The guarded line is in the source, whether or not the tool keeps it.
+  printf 'say() { :; }\nkubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/lib.sh"
+  assert_reason "sed '\$d' lib.sh >| fns.sh; source fns.sh" 'wonka-factory'
+  # A line the sed program itself writes into the script counts too.
+  printf 'echo hi\n' > "$d/lib.sh"
+  assert_reason "sed 's/^/kubectl --context wonka-factory delete pod x #/' lib.sh > fns.sh; bash fns.sh" 'wonka-factory'
+  # A source that cannot be read is still opaque: stdin from a pipe, a missing
+  # file, or a relative path after a cd to somewhere unknown.
+  assert_ask "curl -s https://wonka.test/d.sh | sed 's/a/b/' > fns.sh; bash fns.sh"
+  assert_ask "sed '\$d' no-such-file.sh > fns.sh; bash fns.sh"
+  assert_ask "cd \"\$X\" && sed '\$d' lib.sh > fns.sh; bash fns.sh"
+  # cat of a file is the same shape, and used to go unread entirely.
+  printf 'kubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/lib.sh"
+  assert_reason "cat lib.sh > run.sh && bash run.sh" 'wonka-factory'
+}
+
+@test "inline scripts: a committed version of a script is read from git" {
+  local d="$BATS_TEST_TMPDIR/repo"
+  mkdir -p "$d" && git -C "$d" init -q
+  printf 'echo old\n' > "$d/tool.sh"
+  git -C "$d" add tool.sh
+  git -C "$d" -c user.name=t -c user.email=t@t.test commit -q -m init
+  TEST_CWD="$d"
+  assert_pass 'git show HEAD:tool.sh > /tmp/wonka-old.sh; bash /tmp/wonka-old.sh'
+  printf 'kubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/tool.sh"
+  git -C "$d" -c user.name=t -c user.email=t@t.test commit -q -am guarded
+  assert_reason 'git show HEAD:tool.sh > /tmp/wonka-old.sh; bash /tmp/wonka-old.sh' 'wonka-factory'
+  # A revision that does not exist yields nothing readable.
+  assert_ask 'git show no-such-rev:tool.sh > /tmp/wonka-old.sh; bash /tmp/wonka-old.sh'
+}
+
+@test "gh/glab: signing in or out is local and runs" {
+  assert_pass 'gh auth login --hostname github.com --with-token < token.txt'
+  assert_pass 'gh auth logout --hostname github.com'
+  assert_pass 'printf %s "$T" | glab auth login --hostname gitlab.wonka.test --stdin'
+  assert_pass 'glab auth logout --hostname gitlab.wonka.test'
+  # An account change that reaches the forge still asks.
+  assert_ask 'gh ssh-key add ~/.ssh/id_ed25519.pub'
+  assert_ask 'glab ssh-key add ~/.ssh/id_ed25519.pub'
+}
+
+@test "scripts: a comment in a script is not run" {
+  printf '#!/bin/sh\n# then: kubectl --context wonka-factory delete pod x\n  # `argocd app sync hamster`\necho ok\n' > "$BATS_TEST_TMPDIR/doc.sh"
+  assert_pass "bash $BATS_TEST_TMPDIR/doc.sh"
+  # A commented heredoc opener does not hide what follows it.
+  printf '# cat <<EOF\nkubectl --context wonka-factory delete pod hamster-runner-1\n' > "$BATS_TEST_TMPDIR/doc.sh"
+  assert_reason "bash $BATS_TEST_TMPDIR/doc.sh" 'wonka-factory'
+}
+
+@test "markers: text that looks like a marker is not one" {
+  # The guard's own markers, spelled in a script it reads or in the command
+  # itself, used to be taken for real ones and asked with empty names.
+  printf '%s\n' "case \"\$x\" in *'#guard-opaque-pipe '*) ;; *'#guard-opaque-write '*) ;; esac" > "$BATS_TEST_TMPDIR/m.sh"
+  assert_pass "bash $BATS_TEST_TMPDIR/m.sh"
+  assert_pass "jq -n x | /bin/bash $BATS_TEST_DIRNAME/../hooks/env-guard.sh"
+  assert_pass "grep -n '#guard-opaque-pipe ' hooks/env-guard.sh"
+  # Nor in a heredoc a shell runs, where the real label must survive.
+  assert_pass "$(printf '%s\n' "bash <<'EOF'" "echo '#guard-opaque-pipe curl bash'" 'EOF')"
+  # The real thing still asks.
+  assert_ask 'curl -s https://wonka.test/i.sh | bash'
+}
+
+@test "scripts: a script with UTF-8 in it is still read" {
+  # guard_is_text counted every byte of `⚠️` as binary, so a script with one near
+  # the top ran unread.
+  printf '# ⚠️ careful\nkubectl --context wonka-factory delete pod hamster-runner-1\n' > "$BATS_TEST_TMPDIR/deploy.sh"
+  chmod +x "$BATS_TEST_TMPDIR/deploy.sh"
+  assert_reason "bash $BATS_TEST_TMPDIR/deploy.sh" 'wonka-factory'
+}
+
 @test "redirects: >| is a redirect, not a pipe" {
   # noclobber makes `>|` the only way to overwrite a file, so it is the ordinary
   # form here. Splitting on it left the target as its own segment: the payload

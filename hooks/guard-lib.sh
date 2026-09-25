@@ -146,8 +146,19 @@ guard_allowed() {
 # command of one body and the first of the next merge into a single line, and
 # `bash a.sh && bash b.sh` ends up classifying `…/srv/appkubectl --context
 # production delete …` — one token that matches no guard, so neither prompts.
+#
+# Segments never carry a marker: `#guard-` becomes `#guard_` in the text being
+# split. Markers are printed by the helpers at the start of a line, and a command
+# or script that merely contains the text — this plugin's own env-guard.sh does,
+# in its case patterns — otherwise forged one: running it asked that "`` output
+# is piped into ``". A line that *starts* with `#guard-src:` is kept, because
+# guard_heredoc_bodies hands its labels through here (and defuses its body lines
+# itself); forging one elsewhere could only relabel a prompt, not cause or
+# suppress one. Free unless the text is there.
 guard_segments() {
-  printf '%s\n' "$1" | tr $';|&(){}`\n' $'\n\n\n\n\n\n\n\n'
+  local s="$1"
+  case "$s" in *'#guard-'*) s=$(printf '%s\n' "$s" | sed '/^#guard-src:/!s/#guard-/#guard_/g') ;; esac
+  printf '%s\n' "$s" | tr $';|&(){}`\n' $'\n\n\n\n\n\n\n\n'
 }
 
 # guard_strip_heredocs <command> — the command with every heredoc *body*
@@ -439,6 +450,7 @@ guard_heredoc_bodies() {
         while [ "${trimmed#	}" != "$trimmed" ]; do trimmed="${trimmed#	}"; done
       fi
       [ "$trimmed" = "$delim" ] && { delim=''; continue; }
+      case "$line" in *'#guard-'*) line="${line//\#guard-/#guard_}" ;; esac
       [ "$emit" = 1 ] && printf '%s\n' "$line"
       continue
     fi
@@ -744,7 +756,10 @@ guard_tee_target() {
   return 1
 }
 
-# guard_is_text <file> — 0 when the first 1 KiB is printable text.
+# guard_is_text <file> — 0 when the first 1 KiB is printable text, UTF-8
+# included: bytes 0x80-0xFF count as text, since byte-wise every character
+# of `⚠️` or `ü` is one, and a script with either in its first KiB used to be
+# skipped unread. A binary still fails, on its NULs and control bytes.
 #
 # `/usr/bin/python3 - <<'PY'` puts an executable *binary* in head position, and
 # `head -c 65536` on a Mach-O image yields garbage segments plus `tr: Illegal
@@ -754,7 +769,7 @@ guard_tee_target() {
 # distinguishes a binary in the first place.
 guard_is_text() {
   local n
-  n=$(LC_ALL=C head -c 1024 "$1" 2>/dev/null | LC_ALL=C tr -d '[:print:][:space:]' | wc -c)
+  n=$(LC_ALL=C head -c 1024 "$1" 2>/dev/null | LC_ALL=C tr -d '[:print:][:space:]\200-\377' | wc -c)
   [ "${n:-1}" -eq 0 ]
 }
 
@@ -779,7 +794,11 @@ guard_script_bodies() {
     n=$((n + 1))
     [ $n -gt 4 ] && break
     printf '#guard-src:script %s\n' "${file##*/}"
-    guard_segments "$(guard_strip_heredocs "$(head -c 65536 "$file" 2>/dev/null)")"
+    # Full-line comments never run, and a script that documents a command in
+    # one (`# then \`argocd app sync\``) asked as though it had run it. Dropped
+    # before the heredoc strip, too, so a commented-out `cat <<EOF` cannot open
+    # a heredoc that swallows the real lines after it.
+    guard_segments "$(guard_strip_heredocs "$(head -c 65536 "$file" 2>/dev/null | sed '/^[[:space:]]*#/d')")"
   done <<EOF
 $1
 EOF
@@ -809,6 +828,7 @@ guard_inline_scripts() {
   local raw="$1" segs="$2"
   local seg path targets='|' found=0 n=0 opaque=''
   local line delim='' dashed=0 trimmed spec dl body='' consumer wrote='' emit=0 interp=''
+  local derived dir="${GUARD_CWD:-$PWD}"
 
 
   # Cheap pre-filter: a command that writes no file cannot write a script —
@@ -873,21 +893,30 @@ EOF
   # `echo "kubectl … delete …" > deploy.sh`, `printf … > deploy.sh`
   while IFS= read -r seg; do
     [ -n "$seg" ] || continue
+    # Relative sources are read from where the command will be by then.
+    guard_cd "$dir" "$seg" && { dir="$GUARD_CD_DIR"; continue; }
     case "$seg" in *'>'*) ;; *) continue ;; esac
     guard_head_word "$seg" || continue
     consumer="$GUARD_HEAD_WORD"
-    # cat and tee are the third loop's, and anything else redirecting into a
-    # script this command runs is a producer whose output nobody can read —
-    # `curl … > deploy.sh && bash deploy.sh` is `curl … | bash` with one more
-    # step, and that one already asks.
+    # tee and the heredoc form of cat are the third loop's. A tool reading
+    # files on disk is classified by what it reads (guard_derived_text); any
+    # other producer redirecting into a script this command runs is one whose
+    # output nobody can read — `curl … > deploy.sh && bash deploy.sh` is
+    # `curl … | bash` with one more step, and that one already asks.
     case "$consumer" in
       echo|printf) ;;
-      cat|tee)     continue ;;
+      tee)         continue ;;
       *)
-        if [ -z "$opaque" ]; then
-          wrote=$(guard_redirect_target "$seg") || continue
-          wrote="${wrote#./}"
-          case "$targets" in *"|$wrote|"*) opaque="$consumer $wrote" ;; esac
+        wrote=$(guard_redirect_target "$seg") || continue
+        wrote="${wrote#./}"
+        case "$targets" in *"|$wrote|"*) ;; *) continue ;; esac
+        if derived=$(guard_derived_text "$seg" "$consumer" "$dir"); then
+          n=$((n + 1))
+          [ $n -gt 4 ] && break
+          printf '#guard-src:script %s written by %s in this command\n' "${wrote##*/}" "$consumer"
+          guard_segments "$(guard_strip_heredocs "$derived")"
+        elif [ "$consumer" != cat ] && [ -z "$opaque" ]; then
+          opaque="$consumer $wrote"
         fi
         continue ;;
     esac
@@ -1095,6 +1124,167 @@ guard_pipe_text() {
     i=$((i + 1))
   done
   [ -n "$out" ] && printf '%s\n' "$out"
+  return 0
+}
+
+# guard_cd <dir> <segment> — the directory a `cd` segment leaves the shell in,
+# resolved against <dir>, into $GUARD_CD_DIR; empty when it cannot be known
+# (`cd "$X"`, `cd -`, or a relative cd from an unknown directory). Returns 1
+# when the segment is not a cd at all.
+GUARD_CD_DIR=''
+guard_cd() {
+  local dir="$1" t
+  guard_head_word "$2" || return 1
+  [ "$GUARD_HEAD_WORD" = cd ] || return 1
+  guard_tokenize "$2"
+  t=''
+  local i=0 n=${#GUARD_TOKENS[@]}
+  while [ $i -lt $n ]; do
+    [ "${GUARD_TOKENS[$i]}" = cd ] && { t="${GUARD_TOKENS[$((i + 1))]:-}"; break; }
+    i=$((i + 1))
+  done
+  case "$t" in
+    ''|'~')                  GUARD_CD_DIR="$HOME" ;;
+    '~/'*)                   GUARD_CD_DIR="$HOME/${t#\~/}" ;;
+    '$HOME'/*|'${HOME}'/*)   GUARD_CD_DIR="$HOME/${t#*/}" ;;
+    *'$'*|*'`'*|-*)          GUARD_CD_DIR='' ;;
+    /*)                      GUARD_CD_DIR="$t" ;;
+    *)                       GUARD_CD_DIR="${dir:+$dir/$t}" ;;
+  esac
+  return 0
+}
+
+# guard_derived_text <segment> <tool> <dir> — the text a file-reading tool
+# writes, as far as it can be known: the files it reads plus its own program
+# text. Returns 1 when any of that cannot be read.
+#
+# `sed '$d' bootstrap.sh > fns.sh; source fns.sh` loads a script's functions
+# without running its main line, and `git show HEAD:x.sh > old.sh; bash old.sh`
+# runs the committed version of a script. Both used to ask as an opaque write,
+# though what they produce is a subset of files on disk plus text on this very
+# command line. Classifying the sources is a superset of the output: a guarded
+# command the tool drops still asks, one it keeps is never missed. The program
+# text is included with `/`, `|` and `#` read as line breaks, so a line that
+# `s/^/…/` or `a\` puts into the script is classified as a line of it.
+#
+# Strict about operands, since a source silently left unread is a prompt
+# silently skipped: every operand must be a readable text file, relative paths
+# need a known <dir>, and a tool reading standard input — the tail of a pipe,
+# or `-` — returns 1, because the producer is out of view.
+#
+# guard_tokenize drops quotes, which would split `'s/foo bar/baz/'` into two
+# words and read the second as a file operand, so each quoted string is first
+# swapped for one placeholder word (\001<k>) and kept whole in `quoted`. A fork,
+# but this only runs for a writer whose output the same command executes.
+guard_derived_text() {
+  local seg="$1" tool="$2" dir="$3" i=0 n t f prog='' progset=0 files=0 valopts spec='' sub=''
+  local q qn=0
+  local -a quoted
+  [ -n "$dir" ] || return 1
+  while IFS= read -r q; do
+    if [ $qn -eq 0 ]; then seg="$q"; else quoted[$qn]="$q"; fi
+    qn=$((qn + 1))
+  done <<EOF
+$(printf '%s' "$seg" | LC_ALL=C awk '
+  { s = s (NR > 1 ? " " : "") $0 }
+  END {
+    out = ""; k = 0; n = length(s); i = 1
+    while (i <= n) {
+      c = substr(s, i, 1)
+      if (c == "\047" || c == "\"") {
+        j = i + 1
+        while (j <= n && substr(s, j, 1) != c) j++
+        q[++k] = substr(s, i + 1, j - i - 1)
+        out = out " \001" k " "
+        i = j + 1
+        continue
+      }
+      out = out c; i++
+    }
+    print out
+    for (m = 1; m <= k; m++) print q[m]
+  }')
+EOF
+  guard_tokenize "$seg"
+  n=${#GUARD_TOKENS[@]}
+  while [ $i -lt $n ]; do
+    [ "${GUARD_TOKENS[$i]##*/}" = "$tool" ] && { i=$((i + 1)); break; }
+    i=$((i + 1))
+  done
+  case "$tool" in
+    git)
+      while [ $i -lt $n ]; do
+        t="${GUARD_TOKENS[$i]}"
+        i=$((i + 1))
+        case "$t" in
+          -C) t="${GUARD_TOKENS[$i]:-}"; i=$((i + 1))
+              case "$t" in /*) dir="$t" ;; *'$'*|'') return 1 ;; *) dir="$dir/$t" ;; esac ;;
+          -c) i=$((i + 1)) ;;
+          '>'*|[0-9]'>'*) ;;
+          -*) ;;
+          *) if [ -z "$sub" ]; then sub="$t"
+             else case "$t" in *:*) spec="$t" ;; esac
+             fi ;;
+        esac
+      done
+      case "$sub" in show|cat-file) ;; *) return 1 ;; esac
+      [ -n "$spec" ] || return 1
+      git -C "$dir" cat-file -e "$spec" 2>/dev/null || return 1
+      git -C "$dir" show "$spec" 2>/dev/null | head -c 65536
+      return 0 ;;
+    sed|gsed)             valopts='|-e|-f|-l|--expression|--file|' ;;
+    awk|gawk|mawk|nawk)   valopts='|-F|-v|-f|' ;;
+    grep|egrep|fgrep)     valopts='|-e|-f|-m|-A|-B|-C|--regexp|--file|--max-count|' ;;
+    head|tail)            valopts='|-n|-c|'; progset=1 ;;
+    cut)                  valopts='|-d|-f|-c|-b|'; progset=1 ;;
+    sort)                 valopts='|-k|-t|-T|-S|'; progset=1 ;;
+    uniq)                 valopts='|-f|-s|'; progset=1 ;;
+    cat)                  valopts='|'; progset=1 ;;
+    *) return 1 ;;
+  esac
+  while [ $i -lt $n ]; do
+    t="${GUARD_TOKENS[$i]}"
+    i=$((i + 1))
+    case "$t" in
+      '>'|'>>'|'>|'|[0-9]'>'|[0-9]'>>'|[0-9]'>|'|'&>') i=$((i + 1)); continue ;;
+      '>'*|[0-9]'>'*|'&>'*) continue ;;
+      '<') continue ;;
+      -) return 1 ;;
+    esac
+    case "$valopts" in
+      *"|$t|"*)
+        f="${GUARD_TOKENS[$i]:-}"
+        case "$f" in $'\001'*) f="${quoted[${f#?}]}" ;; esac
+        i=$((i + 1))
+        case "$t" in
+          -e|--expression|--regexp) prog="$prog $f"; progset=1 ;;
+          -f|--file)
+            [ "$tool" = cut ] || [ "$tool" = uniq ] && continue
+            case "$f" in /*) ;; *) f="$dir/$f" ;; esac
+            [ -f "$f" ] && [ -r "$f" ] && guard_is_text "$f" || return 1
+            progset=1
+            head -c 65536 "$f" 2>/dev/null; printf '\n' ;;
+        esac
+        continue ;;
+    esac
+    case "$t" in -?*) continue ;; $'\001'*) t="${quoted[${t#?}]}" ;; esac
+    if [ $progset -eq 0 ]; then
+      prog="$prog $t"; progset=1
+      continue
+    fi
+    case "$t" in
+      "~/"*) f="$HOME/${t#\~/}" ;;
+      /*)    f="$t" ;;
+      *'$'*|*'`'*) return 1 ;;
+      *)     f="$dir/$t" ;;
+    esac
+    [ -f "$f" ] && [ -r "$f" ] && guard_is_text "$f" || return 1
+    files=$((files + 1))
+    [ $files -gt 4 ] && return 1
+    head -c 65536 "$f" 2>/dev/null; printf '\n'
+  done
+  [ $files -gt 0 ] || return 1
+  [ -n "$prog" ] && printf '%s\n' "$prog" | tr '/|#' '\n\n\n'
   return 0
 }
 
