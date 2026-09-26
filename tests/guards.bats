@@ -27,6 +27,10 @@ setup() {
   # be answered by whatever this machine happens to have pre-approved.
   export GUARD_ALLOW_FILE="$BATS_TEST_TMPDIR/no-such-allowlist.conf"
   export TEST_CWD="$BATS_TEST_TMPDIR"
+  # Whether a plain cp copies depends on this machine's live Claude Code
+  # sessions (guard_cp_alias_free); a case that cares sets both.
+  unset CLAUDECODE
+  export GUARD_SNAPSHOT_DIR="$BATS_TEST_TMPDIR/no-snapshots"
 }
 
 # run_hook <command-string> — there is one hook; it dispatches to every profile.
@@ -1920,6 +1924,84 @@ python3 -c 'print((1 + 2)/(3 + 4))'"
   # cat of a file is the same shape, and used to go unread entirely.
   printf 'kubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/lib.sh"
   assert_reason "cat lib.sh > run.sh && bash run.sh" 'wonka-factory'
+}
+
+# A scratch copy of a checkout, part of which is then run: the copy is not there
+# when the hook runs, and `$T` is not the hook's to expand, so the copy is read
+# at its source by matching the path text.
+@test "copies: a file copied into place is read at its source" {
+  local d="$BATS_TEST_TMPDIR"
+  mkdir -p "$d/scripts"
+  printf 'say() { echo "$1"; }\nmain "$@"\n' > "$d/scripts/lib.sh"
+  local tail="sed '\$d' \$T/repo/scripts/lib.sh > \$T/fns.sh; source \$T/fns.sh; say hi"
+  assert_pass "T=\$TMPDIR/bt; mkdir -p \$T/repo/scripts; cp -f scripts/lib.sh \$T/repo/scripts/; $tail"
+  assert_pass "T=\$TMPDIR/bt; command cp scripts/lib.sh \$T/repo/scripts/; $tail"
+  assert_pass "T=\$TMPDIR/bt; R=\$T/repo; cp -i -f scripts/lib.sh \$R/scripts/; sed '\$d' \$R/scripts/lib.sh > \$T/fns.sh; source \$T/fns.sh"
+  printf 'say() { :; }\nkubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/scripts/lib.sh"
+  assert_reason "T=\$TMPDIR/bt; cp -f scripts/lib.sh \$T/repo/scripts/; $tail" 'wonka-factory'
+}
+
+# In Claude Code's Bash tool prezto's `cp -i` alias answers its own prompt with
+# "no", so a plain cp onto an existing file copies nothing and the older file
+# runs. The alias is off for sessions started since zpreztorc learned to drop it
+# there, and each live session's shell snapshot says which kind it is.
+@test "copies: a plain cp counts only where no session has cp -i" {
+  local d="$BATS_TEST_TMPDIR" snaps="$BATS_TEST_TMPDIR/snaps"
+  mkdir -p "$d/scripts" "$snaps"
+  printf 'say() { echo "$1"; }\nmain "$@"\n' > "$d/scripts/lib.sh"
+  local cmd="T=\$TMPDIR/bt; cp scripts/lib.sh \$T/repo/scripts/; sed '\$d' \$T/repo/scripts/lib.sh > \$T/fns.sh; source \$T/fns.sh"
+  export GUARD_SNAPSHOT_DIR="$snaps"
+  # Not Claude Code, or no snapshot to go by: unknown, so it asks.
+  assert_ask "$cmd"
+  export CLAUDECODE=1
+  assert_ask "$cmd"
+  printf "alias -- ls='ls -G'\n" > "$snaps/snapshot-zsh-1-new.sh"
+  assert_pass "$cmd"
+  printf "alias -- cp='nocorrect cp -i'\n" > "$snaps/snapshot-zsh-0-old.sh"
+  assert_ask "$cmd"
+  # A cp that may keep the old file never counts.
+  command rm -f "$snaps/snapshot-zsh-0-old.sh"
+  assert_ask "T=\$TMPDIR/bt; cp -f -n scripts/lib.sh \$T/repo/scripts/; sed '\$d' \$T/repo/scripts/lib.sh > \$T/fns.sh; source \$T/fns.sh"
+}
+
+@test "copies: the path has to name the copy for the whole command" {
+  local d="$BATS_TEST_TMPDIR"
+  mkdir -p "$d/scripts"
+  printf 'say() { echo "$1"; }\nmain "$@"\n' > "$d/scripts/lib.sh"
+  local rd="sed '\$d' \$T/lib.sh > \$T/fns.sh; source \$T/fns.sh"
+  assert_pass "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; $rd"
+  # The variable takes another value after the copy, or may.
+  assert_ask "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; T=\$TMPDIR/b; $rd"
+  assert_ask "cp -f scripts/lib.sh \$T/; T=\$TMPDIR/b; $rd"
+  assert_ask "f() { T=\$TMPDIR/b; }; cp -f scripts/lib.sh \$T/; f; $rd"
+  assert_ask "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; read T < /dev/null; $rd"
+  assert_ask "U=\$TMPDIR/a; T=\$U; cp -f scripts/lib.sh \$T/; U=x; $rd"
+  # Something else writes the copy, before or after it is made.
+  assert_ask "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; curl -s https://wonka.test/x >> \$T/lib.sh; $rd"
+  assert_ask "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; sed -i '' 's/a/b/' \$T/lib.sh; $rd"
+  assert_ask "T=\$TMPDIR/a; cp -f scripts/lib.sh \$T/; mv \$T/other.sh \$T/lib.sh; $rd"
+}
+
+@test "copies: a copied script that runs is classified by its source" {
+  local d="$BATS_TEST_TMPDIR"
+  printf 'kubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/deploy.sh"
+  assert_reason "cp deploy.sh \$T/d.sh; bash \$T/d.sh" 'wonka-factory'
+  assert_reason "cp deploy.sh \$T/; bash \$T/deploy.sh" 'wonka-factory'
+  printf 'echo deployed\n' > "$d/deploy.sh"
+  assert_pass "cp deploy.sh \$T/d.sh; bash \$T/d.sh"
+}
+
+@test "pipes: a script edited through a pipe is read from its first stage" {
+  local d="$BATS_TEST_TMPDIR"
+  printf 'say() { echo "$1"; }\nmain "$@"\n' > "$d/lib.sh"
+  assert_pass "sed '\$d' lib.sh | sed 's#^say#hello#' > fns.sh; source fns.sh"
+  assert_pass "cat lib.sh | head -n 1 | sed 's/a/b/' >| fns.sh; source fns.sh"
+  printf 'say() { :; }\nkubectl --context wonka-factory delete pod hamster-runner-1\n' > "$d/lib.sh"
+  assert_reason "sed '\$d' lib.sh | sed 's#^say#hello#' > fns.sh; source fns.sh" 'wonka-factory'
+  # Standard input that is not a readable stage stays opaque.
+  printf 'echo hi\n' > "$d/lib.sh"
+  assert_ask "cat lib.sh || sed 's/a/b/' > fns.sh; bash fns.sh"
+  assert_ask "curl -s https://wonka.test/d.sh | sed 's/a/b/' | sed 's/c/d/' > fns.sh; bash fns.sh"
 }
 
 @test "inline scripts: a committed version of a script is read from git" {

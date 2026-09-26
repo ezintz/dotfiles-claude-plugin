@@ -837,7 +837,7 @@ guard_inline_scripts() {
   # `tee` earns its own arm because it takes the file as an operand — there is
   # no `>` anywhere in `tee deploy.sh <<'EOF'`.
   case "$raw" in
-    *'>'*|*tee*) ;;
+    *'>'*|*tee*|*cp' '*) ;;
     *) [ -n "${GUARD_HEREDOC_BODY:-}" ] || return 0 ;;
   esac
 
@@ -891,13 +891,23 @@ EOF
   fi
 
   # `echo "kubectl … delete …" > deploy.sh`, `printf … > deploy.sh`
+  local k=-1 inbody=0
+  GUARD_SEGL=(); GUARD_DIRL=(); GUARD_CP_KEY=(); GUARD_CP_SRC=()
   while IFS= read -r seg; do
     [ -n "$seg" ] || continue
+    k=$((k + 1)); GUARD_SEGL[$k]="$seg"; GUARD_DIRL[$k]="$dir"
+    # Past the command's own segments are the bodies of scripts it runs, which
+    # were read from elsewhere and run from their own directory.
+    case "$seg" in '#guard-src:'*) inbody=1; continue ;; esac
     # Relative sources are read from where the command will be by then.
     guard_cd "$dir" "$seg" && { dir="$GUARD_CD_DIR"; continue; }
-    case "$seg" in *'>'*) ;; *) continue ;; esac
     guard_head_word "$seg" || continue
     consumer="$GUARD_HEAD_WORD"
+    if [ "$consumer" = cp ] || [ "$consumer" = command ]; then
+      [ $inbody -eq 0 ] && guard_cp_record "$seg" "$dir" "$targets" "$segs" "$raw"
+      continue
+    fi
+    case "$seg" in *'>'*) ;; *) continue ;; esac
     # tee and the heredoc form of cat are the third loop's. A tool reading
     # files on disk is classified by what it reads (guard_derived_text); any
     # other producer redirecting into a script this command runs is one whose
@@ -910,7 +920,7 @@ EOF
         wrote=$(guard_redirect_target "$seg") || continue
         wrote="${wrote#./}"
         case "$targets" in *"|$wrote|"*) ;; *) continue ;; esac
-        if derived=$(guard_derived_text "$seg" "$consumer" "$dir"); then
+        if derived=$(guard_derived_at "$k"); then
           n=$((n + 1))
           [ $n -gt 4 ] && break
           printf '#guard-src:script %s written by %s in this command\n' "${wrote##*/}" "$consumer"
@@ -1249,7 +1259,8 @@ EOF
       '>'|'>>'|'>|'|[0-9]'>'|[0-9]'>>'|[0-9]'>|'|'&>') i=$((i + 1)); continue ;;
       '>'*|[0-9]'>'*|'&>'*) continue ;;
       '<') continue ;;
-      -) return 1 ;;
+      -) [ "${GUARD_DERIVED_PIPED:-0}" = 1 ] || return 1
+         printf '%s\n' "$GUARD_DERIVED_STDIN"; files=$((files + 1)); continue ;;
     esac
     case "$valopts" in
       *"|$t|"*)
@@ -1275,16 +1286,347 @@ EOF
     case "$t" in
       "~/"*) f="$HOME/${t#\~/}" ;;
       /*)    f="$t" ;;
-      *'$'*|*'`'*) return 1 ;;
+      *'$'*|*'`'*) f='' ;;
       *)     f="$dir/$t" ;;
     esac
+    # A file this command copies into place first is read at its source: at
+    # classification time the copy is missing, or still an older one.
+    guard_copy_source "${f:-$t}" && f="$GUARD_COPY_SRC"
+    [ -n "$f" ] || return 1
     [ -f "$f" ] && [ -r "$f" ] && guard_is_text "$f" || return 1
     files=$((files + 1))
     [ $files -gt 4 ] && return 1
     head -c 65536 "$f" 2>/dev/null; printf '\n'
   done
-  [ $files -gt 0 ] || return 1
+  # Standard input is readable only when guard_derived_at found the stage
+  # feeding it; a tool given files ignores it.
+  if [ $files -eq 0 ]; then
+    [ "${GUARD_DERIVED_PIPED:-0}" = 1 ] || return 1
+    printf '%s\n' "$GUARD_DERIVED_STDIN"
+  fi
   [ -n "$prog" ] && printf '%s\n' "$prog" | tr '/|#' '\n\n\n'
+  return 0
+}
+
+# guard_derived_at <k> [depth] — guard_derived_text for segment <k> of
+# guard_inline_scripts' walk (GUARD_SEGL/GUARD_DIRL), with its standard input
+# read too when a readable stage pipes into it:
+# `sed '$d' lib.sh | sed 's#^DIR=.*#DIR=/x#' > fns.sh` writes lib.sh minus a
+# line, edited. Three stages back at most; a stage that cannot be read makes
+# the whole chain unreadable, as `curl … | sed … > x.sh` must be.
+GUARD_SEGL=()
+GUARD_DIRL=()
+guard_derived_at() {
+  local k="$1" depth="${2:-0}" seg up
+  local GUARD_DERIVED_PIPED=0 GUARD_DERIVED_STDIN=''
+  seg="${GUARD_SEGL[$k]}"
+  guard_head_word "$seg" || return 1
+  local tool="$GUARD_HEAD_WORD"
+  if [ "$k" -gt 0 ] && guard_piped_from "${GUARD_SEGL[$((k - 1))]}" "$seg"; then
+    [ "$depth" -lt 3 ] || return 1
+    up=$(guard_derived_at $((k - 1)) $((depth + 1))) || return 1
+    GUARD_DERIVED_PIPED=1
+    GUARD_DERIVED_STDIN="$up"
+  fi
+  guard_derived_text "$seg" "$tool" "${GUARD_DIRL[$k]}"
+}
+
+# guard_piped_from <prev> <cur> — 0 when the raw command has segment <prev>
+# piped (`|`, not `||`) straight into <cur>. guard_segments splits on `|`, so
+# only $GUARD_RAW_CMD still says which segments were one pipeline. A <prev>
+# that occurs twice in it is ambiguous and answers no.
+guard_piped_from() {
+  local prev="$1" cur="$2" raw="${GUARD_RAW_CMD:-}" rest
+  prev="${prev#"${prev%%[![:space:]]*}"}"; prev="${prev%"${prev##*[![:space:]]}"}"
+  cur="${cur#"${cur%%[![:space:]]*}"}"; cur="${cur%"${cur##*[![:space:]]}"}"
+  [ -n "$prev" ] && [ -n "$cur" ] || return 1
+  rest="${raw#*"$prev"}"
+  [ "$rest" != "$raw" ] || return 1
+  case "$rest" in *"$prev"*) return 1 ;; esac
+  rest="${rest#"${rest%%[![:space:]]*}"}"
+  case "$rest" in '||'*) return 1 ;; '|'*) ;; *) return 1 ;; esac
+  rest="${rest#|}"
+  rest="${rest#"${rest%%[![:space:]]*}"}"
+  case "$rest" in "$cur"*) return 0 ;; esac
+  return 1
+}
+
+# --- files this command copies into place ----------------------------------
+
+# `cp scripts/setup/bootstrap.sh "$T/repo/scripts/setup/"` followed by
+# `sed '$d' "$T/repo/scripts/setup/bootstrap.sh" > "$T/lib.sh"; source
+# "$T/lib.sh"` builds a scratch copy of a checkout and runs part of it. The
+# copy does not exist yet when the hook runs, and `$T` cannot be expanded: the
+# hook's environment is not the Bash tool's (its TMPDIR differs), so an
+# expanded path would name a file other than the one that runs. Matching the
+# *text* needs no value — `$T/…/bootstrap.sh` names the same file in both
+# places — as long as that text keeps meaning one file for the whole command,
+# which guard_cp_key_stable checks.
+#
+# Recorded only for a copy that certainly happens (guard_cp_overwrites), since
+# a copy that is silently skipped leaves an older file behind, and the older
+# file is what runs.
+GUARD_CP_KEY=()
+GUARD_CP_SRC=()
+GUARD_COPY_SRC=''
+guard_copy_source() {
+  local i=0 n=${#GUARD_CP_KEY[@]}
+  GUARD_COPY_SRC=''
+  while [ $i -lt $n ]; do
+    if [ "${GUARD_CP_KEY[$i]}" = "$1" ]; then
+      GUARD_COPY_SRC="${GUARD_CP_SRC[$i]}"; return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# guard_cp_alias_free — 0 when `cp` in Claude Code's Bash tool is the plain
+# command. prezto aliases it to `cp -i` for an interactive shell, and in the
+# tool nobody can answer the prompt, so an overwrite reads "no" and is skipped
+# with the command carrying on. zpreztorc turns the alias off when CLAUDECODE is
+# set, but the tool's shell is a snapshot taken at session start, so a session
+# begun before that still has it. Each live session keeps one snapshot file and
+# it is removed when the session ends, so no snapshot defining the alias means
+# no session has it. Unknown — no snapshot at all, not Claude Code — is no.
+guard_cp_alias_free() {
+  local d="${GUARD_SNAPSHOT_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots}" f any=0
+  [ -n "${CLAUDECODE:-}" ] || return 1
+  # Globbing is off for the whole guard (set -f above); this one is a path.
+  set +f
+  set -- "$d"/snapshot-*
+  set -f
+  for f in "$@"; do
+    [ -f "$f" ] || continue
+    any=1
+    grep -qE "^alias (-- )?cp=.*[[:space:]]-[[:alnum:]]*[inu]" "$f" 2>/dev/null && return 1
+  done
+  [ $any -eq 1 ]
+}
+
+# guard_cp_key_stable <key> <cp-segment> <segments> <raw> — 0 when <key>, the
+# destination text of a copy, names that copy for the whole command:
+#
+# - Nothing else mentions the file except to read or run it. Order is not
+#   consulted, because a function defined before the copy can run after it; so
+#   any other writer anywhere, a script body the guard read included, voids it.
+#   A program that writes the file without naming it is not seen — the same
+#   limit as reading any source from disk before the command has run.
+# - Every variable in the path, and in the values it is built from, is set at
+#   most once, before the copy, in the straight-line start of the command —
+#   not inside a function, a subshell, a loop or a condition, where it could
+#   take its value after the copy did. Nor by `read`/`for`/`unset`/`printf -v`.
+#   `eval` could do anything and voids every key.
+guard_cp_key_stable() {
+  local key="$1" cpseg="$2" segs="$3" raw="$4" base="${1##*/}" seg w
+  local names='' seen='|' nm rest t i n cnt pre p b cppos
+  [ -n "$base" ] || return 1
+  case "$raw" in *eval*) return 1 ;; esac
+  while IFS= read -r seg; do
+    [ -n "$seg" ] && [ "$seg" != "$cpseg" ] || continue
+    case "$seg" in *"$base"*) ;; *) continue ;; esac
+    case "$seg" in '#guard-src:'*) continue ;; esac
+    guard_head_word "$seg" || return 1
+    case "$GUARD_HEAD_WORD" in
+      sed|gsed)  case "$seg" in *' -i'*|*--in-place*) return 1 ;; esac ;;
+      awk|gawk)  case "$seg" in *inplace*) return 1 ;; esac ;;
+      grep|egrep|fgrep|head|tail|cut|cat|chmod|ls|test|'['|wc|diff|cmp|file|stat|source|.|bash|sh|zsh) ;;
+      *) return 1 ;;
+    esac
+    case "$seg" in
+      *'>'*) if w=$(guard_redirect_target "$seg"); then
+               case "$w" in *"$base"*) return 1 ;; esac
+             fi ;;
+    esac
+  done <<EOF
+$segs
+EOF
+  case "${GUARD_HEREDOC_BODY:-}" in *"$base"*) return 1 ;; esac
+
+  rest="$key"
+  while :; do
+    case "$rest" in *'$'*) ;; *) break ;; esac
+    rest="${rest#*\$}"; rest="${rest#\{}"
+    nm="${rest%%[!A-Za-z0-9_]*}"
+    case "$nm" in ''|[0-9]*) return 1 ;; esac
+    names="$names $nm"
+  done
+  cppos="${cpseg#"${cpseg%%[![:space:]]*}"}"
+  cppos="${raw%%"$cppos"*}"
+  # A worklist, since checking an assignment adds the names in its value.
+  while :; do
+    names="${names# }"
+    [ -n "$names" ] || break
+    nm="${names%% *}"
+    case "$names" in *' '*) names="${names#* }" ;; *) names='' ;; esac
+    case "$seen" in *"|$nm|"*) continue ;; esac
+    seen="$seen$nm|"
+    cnt=0
+    while IFS= read -r seg; do
+      [ -n "$seg" ] || continue
+      case "$seg" in *"$nm"*) ;; *) continue ;; esac
+      guard_tokenize "$seg"
+      n=${#GUARD_TOKENS[@]}; i=0
+      while [ $i -lt $n ]; do
+        t="${GUARD_TOKENS[$i]}"
+        case "$t" in
+          "$nm="*)
+            cnt=$((cnt + 1))
+            # The value's own variables have to hold still as well.
+            rest="${t#*=}"
+            while :; do
+              case "$rest" in *'$'*) ;; *) break ;; esac
+              rest="${rest#*\$}"; rest="${rest#\{}"
+              w="${rest%%[!A-Za-z0-9_]*}"
+              case "$w" in ''|[0-9]*) return 1 ;; esac
+              names="$names $w"
+            done ;;
+          "$nm")
+            case "${GUARD_TOKENS[0]}" in
+              read|unset|for|select|getopts|mapfile|readarray|printf|export|local|declare|typeset|readonly) return 1 ;;
+            esac ;;
+        esac
+        i=$((i + 1))
+      done
+    done <<EOF
+$segs
+EOF
+    [ $cnt -le 1 ] || return 1
+    [ $cnt -eq 1 ] || continue
+    # Where the assignment is: the earliest `NAME=` at a word start, and all
+    # of the command before it.
+    case "$raw" in
+      "$nm="*) pre='' ;;
+      *)
+        pre="$raw"
+        for b in ' ' ';' '&' '|' '	' '
+'; do
+          case "$raw" in *"$b$nm="*) ;; *) continue ;; esac
+          p="${raw%%"$b$nm="*}"
+          [ ${#p} -lt ${#pre} ] && pre="$p"
+        done
+        [ "$pre" != "$raw" ] || return 1 ;;
+    esac
+    [ ${#pre} -lt ${#cppos} ] || return 1
+    case "$pre" in
+      *'('*|*'{'*|*'`'*|*'for '*|*'while '*|*'until '*|*'if '*|*'case '*|*'select '*) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# guard_cp_overwrites <segment> — 0 when this cp replaces its destination for
+# certain: `-f` given last (it overrides the alias's `-i`), the alias bypassed
+# (`command cp`, `/bin/cp`), or no alias to bypass (guard_cp_alias_free).
+# `-n`/`-u` may keep the old file; `-i` does in the Bash tool.
+guard_cp_overwrites() {
+  local last="$1" noalias="$2"
+  [ "$last" = f ] && return 0
+  [ -z "$last" ] || return 1
+  [ "$noalias" = 1 ] && return 0
+  guard_cp_alias_free
+}
+
+# guard_cp_record <segment> <dir> <targets> <segments> <raw> — records what a
+# `cp` segment copies where (GUARD_CP_KEY → GUARD_CP_SRC), and prints the
+# source's segments for a copy the command then runs: `cp -f deploy.sh
+# "$T/d.sh"; bash "$T/d.sh"` runs deploy.sh, and the copy used to be read as a
+# path that is not there, i.e. not at all. That part holds for any cp: an older
+# file left in place is no more readable than a missing one was.
+guard_cp_record() {
+  local seg="$1" dir="$2" targets="$3" segs="$4" raw="$5"
+  local i=0 n t noalias=0 last='' flags c endopts=0 d dk nops s sp tk key keys dirmode=0
+  local -a ops
+  guard_tokenize "$seg"
+  n=${#GUARD_TOKENS[@]}
+  while [ $i -lt $n ]; do
+    t="${GUARD_TOKENS[$i]}"
+    case "$t" in
+      command) noalias=1 ;;
+      cp) break ;;
+      */cp) noalias=1; break ;;
+    esac
+    i=$((i + 1))
+  done
+  [ $i -lt $n ] || return 0
+  i=$((i + 1))
+  while [ $i -lt $n ]; do
+    t="${GUARD_TOKENS[$i]}"
+    i=$((i + 1))
+    case "$t" in '>'*|[0-9]'>'*|'<'*|'&'*) break ;; esac
+    if [ $endopts -eq 0 ]; then
+      case "$t" in
+        --) endopts=1; continue ;;
+        --force) last=f; continue ;;
+        --interactive) last=i; continue ;;
+        --no-clobber|--update*) last=n; continue ;;
+        --target-directory*|--symbolic-link|--link) return 0 ;;
+        --*) continue ;;
+        -?*)
+          flags="${t#-}"
+          while [ -n "$flags" ]; do
+            c="${flags%"${flags#?}"}"; flags="${flags#?}"
+            case "$c" in
+              f) last=f ;; i) last=i ;; n|u) last=n ;;
+              t|s|l) return 0 ;;
+            esac
+          done
+          continue ;;
+      esac
+    fi
+    ops[${#ops[@]}]="$t"
+  done
+  nops=${#ops[@]}
+  [ $nops -ge 2 ] || return 0
+  d="${ops[$((nops - 1))]}"
+  case "$d" in
+    '$'*)  dk="$d" ;;
+    "~/"*) dk="$HOME/${d#\~/}" ;;
+    /*)    dk="$d" ;;
+    *'$'*) return 0 ;;
+    *)     [ -n "$dir" ] || return 0; dk="$dir/$d" ;;
+  esac
+  case "$dk" in *'`'*|*'*'*|*'?'*|*'['*|*'$('*) return 0 ;; esac
+  if [ $nops -gt 2 ]; then dirmode=1
+  else
+    case "$d" in */) dirmode=1 ;; *'$'*) ;; *) [ -d "$dk" ] && dirmode=1 ;; esac
+  fi
+  i=0
+  while [ $i -lt $((nops - 1)) ]; do
+    s="${ops[$i]}"
+    i=$((i + 1))
+    case "$s" in
+      *'$'*|*'`'*|*'*'*|*'?'*|*'['*) continue ;;
+      "~/"*) sp="$HOME/${s#\~/}" ;;
+      /*)    sp="$s" ;;
+      *)     [ -n "$dir" ] || continue; sp="$dir/$s" ;;
+    esac
+    [ -f "$sp" ] && [ -r "$sp" ] || continue
+    # A destination that is a directory takes the source's name. Whether
+    # `$T/x` is one cannot be looked up, so it stands for both.
+    if [ $dirmode -eq 1 ]; then keys="${dk%/}/${s##*/}"
+    else
+      case "$d" in *'$'*) keys="$dk
+$dk/${s##*/}" ;; *) keys="$dk" ;; esac
+    fi
+    while IFS= read -r key; do
+      tk="${d%/}${key#"${dk%/}"}"; tk="${tk#./}"
+      case "$targets" in
+        *"|$tk|"*)
+          if guard_is_text "$sp"; then
+            printf '#guard-src:script %s copied from %s in this command\n' "${tk##*/}" "$s"
+            guard_segments "$(guard_strip_heredocs "$(head -c 65536 "$sp" 2>/dev/null | sed '/^[[:space:]]*#/d')")"
+          fi ;;
+      esac
+      [ ${#GUARD_CP_KEY[@]} -lt 8 ] || continue
+      guard_cp_overwrites "$last" "$noalias" || continue
+      guard_cp_key_stable "$key" "$seg" "$segs" "$raw" || continue
+      GUARD_CP_KEY[${#GUARD_CP_KEY[@]}]="$key"
+      GUARD_CP_SRC[${#GUARD_CP_SRC[@]}]="$sp"
+    done <<EOF
+$keys
+EOF
+  done
   return 0
 }
 
