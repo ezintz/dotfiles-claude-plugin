@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
@@ -29,13 +30,15 @@ STUBS = os.path.join(TESTS, "stubs")
 
 # The same environment guards.bats builds: stubbed binaries for anything whose
 # answer would otherwise come from this machine (kube context, docker endpoint,
-# TF workspace), and an allowlist path that deliberately does not exist, so a
-# rule in the real ~/.claude/guard-allow.conf cannot quietly pass a case.
+# TF workspace), and an empty home directory, so a rule in the real
+# ~/.claude/guard-allow.conf cannot quietly pass a case.
+SCRATCH = tempfile.TemporaryDirectory(prefix="env-guard-matrix-")
 ENV = dict(os.environ)
 ENV["PATH"] = STUBS + os.pathsep + ENV.get("PATH", "")
 ENV["KUBE_TEST_CONTEXT"] = "wonka-factory"
-ENV["GUARD_ALLOW_FILE"] = os.path.join(TESTS, "no-such-allowlist.conf")
-for leaked in ("OS_CLOUD", "OS_CLOUD_NAME", "KUBECONFIG", "ARGOCD_SERVER"):
+ENV["HOME"] = SCRATCH.name
+for leaked in ("OS_CLOUD", "OS_CLOUD_NAME", "KUBECONFIG", "ARGOCD_SERVER",
+               "CLAUDECODE", "CLAUDE_CONFIG_DIR"):
     ENV.pop(leaked, None)
 
 

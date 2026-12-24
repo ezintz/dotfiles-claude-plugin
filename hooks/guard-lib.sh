@@ -31,7 +31,10 @@
 set -u
 set -f    # no globbing while word-splitting untrusted command strings
 
-GUARD_JQ="${GUARD_JQ:-$(command -v jq || echo /usr/bin/jq)}"
+# Nothing here is taken from a GUARD_* variable of the environment: a checked-in
+# .claude/settings.json can set any variable for a repository's sessions, and
+# one that names the parser or the allowlist is an off switch.
+GUARD_JQ="$(command -v jq)"
 
 GUARD_TOKENS=()
 GUARD_ARGS=()
@@ -99,7 +102,7 @@ guard_ask() {
 # else in the same project still asks: a rule for bench-db.internal does
 # nothing for a mistyped prod-db.internal.
 #
-# The file lives in $HOME and nowhere else on purpose. A guard an agent can
+# The file lives in $HOME/.claude and nowhere else on purpose. A guard an agent can
 # switch off is not a guard, and an agent edits files inside the project all
 # day — an allowlist checked into the repo (or written to it mid-session)
 # would be self-approval with extra steps. It is read as data, never sourced,
@@ -107,7 +110,7 @@ guard_ask() {
 #
 # Read only when a prompt is about to fire, so the common path never touches
 # the disk for it.
-GUARD_ALLOW_FILE="${GUARD_ALLOW_FILE:-$HOME/.claude/guard-allow.conf}"
+GUARD_ALLOW_FILE="${HOME:-/nonexistent}/.claude/guard-allow.conf"
 
 # guard_allowed <binary> <action> <target> — 0 when a rule covers this
 # invocation in the current working directory ($GUARD_CWD).
@@ -1403,7 +1406,7 @@ guard_copy_source() {
 # it is removed when the session ends, so no snapshot defining the alias means
 # no session has it. Unknown — no snapshot at all, not Claude Code — is no.
 guard_cp_alias_free() {
-  local d="${GUARD_SNAPSHOT_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots}" f any=0
+  local d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots" f any=0
   [ -n "${CLAUDECODE:-}" ] || return 1
   # Globbing is off for the whole guard (set -f above); this one is a path.
   set +f

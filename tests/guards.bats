@@ -23,14 +23,14 @@ setup() {
   # Non-local fallback context for cases that omit --context, so a machine
   # whose current context is `orbstack` doesn't silently pass ask-cases.
   export KUBE_TEST_CONTEXT="wonka-factory"
-  # The allowlist is a real file in $HOME; a case that does not opt in must not
-  # be answered by whatever this machine happens to have pre-approved.
-  export GUARD_ALLOW_FILE="$BATS_TEST_TMPDIR/no-such-allowlist.conf"
+  # The allowlist and the shell snapshots are real files in $HOME; a case must
+  # not be answered by whatever this machine happens to have there.
+  export TEST_HOME="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$TEST_HOME/.claude"
   export TEST_CWD="$BATS_TEST_TMPDIR"
-  # Whether a plain cp copies depends on this machine's live Claude Code
-  # sessions (guard_cp_alias_free); a case that cares sets both.
-  unset CLAUDECODE
-  export GUARD_SNAPSHOT_DIR="$BATS_TEST_TMPDIR/no-snapshots"
+  # Whether a plain cp copies depends on the live Claude Code sessions
+  # (guard_cp_alias_free); a case that cares sets both.
+  unset CLAUDECODE CLAUDE_CONFIG_DIR
 }
 
 # run_hook <command-string> — there is one hook; it dispatches to every profile.
@@ -39,7 +39,7 @@ setup() {
 run_hook() {
   local cmd="$1"
   run --separate-stderr env PATH="${BATS_TEST_DIRNAME}/stubs:$PATH" \
-    GUARD_ALLOW_FILE="$GUARD_ALLOW_FILE" \
+    HOME="$TEST_HOME" \
     "$HOOK" <<<"$(jq -cn --arg c "$cmd" --arg cwd "$TEST_CWD" \
       '{cwd:$cwd, tool_input:{command:$c}}')"
 }
@@ -1336,8 +1336,7 @@ assert_vocab_covers() { # <binary> <guard-file> <verb>...
 # the session in the acme-api checkout they are written for.
 allowlist() {
   mkdir -p "$BATS_TEST_TMPDIR/acme-api/sub" "$BATS_TEST_TMPDIR/other-project"
-  : > "$GUARD_ALLOW_FILE"
-  printf '%s\n' "$@" >> "$GUARD_ALLOW_FILE"
+  printf '%s\n' "$@" > "$TEST_HOME/.claude/guard-allow.conf"
   TEST_CWD="$BATS_TEST_TMPDIR/acme-api"
 }
 
@@ -1384,9 +1383,9 @@ allowlist() {
   # repo cannot ship one and a session working inside a project does not stray.
   command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null || skip "needs passwordless sudo"
   allowlist "$BATS_TEST_TMPDIR/acme-api | mysql | host bench-db.internal* | *"
-  sudo -n chown root "$GUARD_ALLOW_FILE"
+  sudo -n chown root "$TEST_HOME/.claude/guard-allow.conf"
   assert_ask 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
-  sudo -n chown "$(id -u)" "$GUARD_ALLOW_FILE"
+  sudo -n chown "$(id -u)" "$TEST_HOME/.claude/guard-allow.conf"
 }
 
 @test "allowlist: no file at all changes nothing" {
@@ -1399,6 +1398,17 @@ allowlist() {
   assert_pass 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
   TEST_CWD="$BATS_TEST_TMPDIR/other-project"
   assert_ask 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
+}
+
+@test "environment: no variable can repoint jq or the allowlist" {
+  local cmd='kubectl --context wonka-factory delete pod squirrel-0'
+  printf '* | * | * | *\n' > "$BATS_TEST_TMPDIR/mine.conf"
+  export GUARD_ALLOW_FILE="$BATS_TEST_TMPDIR/mine.conf"
+  assert_ask "$cmd"
+  export GUARD_JQ=/usr/bin/true
+  assert_reason "$cmd" 'wonka-factory'
+  export GUARD_JQ=/nonexistent/jq
+  assert_reason "$cmd" 'wonka-factory'
 }
 
 # --- heads and wrappers that can execute ------------------------------------
@@ -2073,11 +2083,10 @@ python3 -c 'print((1 + 2)/(3 + 4))'"
 # runs. The alias is off for sessions started since zpreztorc learned to drop it
 # there, and each live session's shell snapshot says which kind it is.
 @test "copies: a plain cp counts only where no session has cp -i" {
-  local d="$BATS_TEST_TMPDIR" snaps="$BATS_TEST_TMPDIR/snaps"
+  local d="$BATS_TEST_TMPDIR" snaps="$TEST_HOME/.claude/shell-snapshots"
   mkdir -p "$d/scripts" "$snaps"
   printf 'say() { echo "$1"; }\nmain "$@"\n' > "$d/scripts/lib.sh"
   local cmd="T=\$TMPDIR/bt; cp scripts/lib.sh \$T/repo/scripts/; sed '\$d' \$T/repo/scripts/lib.sh > \$T/fns.sh; source \$T/fns.sh"
-  export GUARD_SNAPSHOT_DIR="$snaps"
   # Not Claude Code, or no snapshot to go by: unknown, so it asks.
   assert_ask "$cmd"
   export CLAUDECODE=1
@@ -2340,15 +2349,26 @@ python3 -c 'print((1 + 2)/(3 + 4))'"
 # without jq nothing can be parsed, so a guarded binary asks instead of passing
 # =============================================================================
 
+# no_jq_path — a PATH with what the hook needs except jq. Dropping a directory
+# from the real PATH would not do: recent macOS ships /usr/bin/jq.
+no_jq_path() {
+  local t
+  mkdir -p "$BATS_TEST_TMPDIR/nojq"
+  for t in bash cat dirname grep sed tr; do
+    ln -sf "$(command -v "$t")" "$BATS_TEST_TMPDIR/nojq/$t"
+  done
+  printf '%s' "$BATS_TEST_TMPDIR/nojq"
+}
+
 @test "no jq: a command naming a guarded binary asks" {
-  run --separate-stderr env GUARD_JQ=/nonexistent/jq "$HOOK" \
+  run --separate-stderr env PATH="$(no_jq_path)" "$HOOK" \
     <<<'{"cwd":"/tmp","tool_input":{"command":"kubectl --context wonka-factory delete ns oompa"}}'
   [[ "$output" == *'"permissionDecision":"ask"'* ]]
   [[ "$output" == *'jq is not installed'* ]]
 }
 
 @test "no jq: a command naming no guarded binary passes" {
-  run --separate-stderr env GUARD_JQ=/nonexistent/jq "$HOOK" \
+  run --separate-stderr env PATH="$(no_jq_path)" "$HOOK" \
     <<<'{"cwd":"/tmp","tool_input":{"command":"ls -la ~/github-projects && cat kubectl-helper.md"}}'
   [ -z "$output" ]
 }
