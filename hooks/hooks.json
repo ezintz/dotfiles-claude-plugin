@@ -6,8 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/bash \"${CLAUDE_PLUGIN_ROOT}/hooks/env-guard.sh\"",
+            "command": "/bin/bash",
+            "args": [
+              "-p",
+              "${CLAUDE_PLUGIN_ROOT}/hooks/env-guard.sh"
+            ],
             "timeout": 15,
+            "onFailure": "block",
             "statusMessage": "Checking target environment..."
           }
         ]

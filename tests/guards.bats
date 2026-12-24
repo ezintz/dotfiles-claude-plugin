@@ -626,6 +626,63 @@ assert_raw_ask() { # <stdin>
     assert_raw_ask '{"cwd":"/tmp","tool_input":{"command":"kubectl delete pod x"}}'
 }
 
+# broken_hook <line> — a copy of the plugin's hooks whose first profile starts
+# with <line>, to see what a crash in the classifier turns into.
+broken_hook() {
+  rm -rf "$BATS_TEST_TMPDIR/broken"
+  cp -R "${BATS_TEST_DIRNAME}/../hooks" "$BATS_TEST_TMPDIR/broken"
+  printf '%s\n' "$1" > "$BATS_TEST_TMPDIR/broken/guards/aaa.guard"
+  HOOK="$BATS_TEST_TMPDIR/broken/env-guard.sh"
+}
+
+@test "failure: a classifier that dies asks instead of passing" {
+  local payload='{"cwd":"/tmp","tool_input":{"command":"ls"}}'
+  broken_hook 'exit 3'
+  assert_raw_ask "$payload"
+  broken_hook ': "$GUARD_NO_SUCH_VARIABLE"'
+  assert_raw_ask "$payload"
+  broken_hook 'kill -9 $$'
+  assert_raw_ask "$payload"
+  rm -rf "$BATS_TEST_TMPDIR/broken/guards/"*.guard
+  assert_raw_ask "$payload"
+  # The same copy, intact, stays quiet.
+  broken_hook ':'
+  raw_hook "$payload"
+  [ -z "$output" ]
+}
+
+# hook_as_registered <stdin> — the exact command line hooks.json gives Claude
+# Code, so a typo in it is caught here and not by a blocked session.
+hook_as_registered() {
+  local root="${BATS_TEST_DIRNAME}/.." cmd args=() a
+  cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$root/hooks/hooks.json")
+  while IFS= read -r a; do
+    args[${#args[@]}]="${a//\$\{CLAUDE_PLUGIN_ROOT\}/$root}"
+  done < <(jq -r '.hooks.PreToolUse[0].hooks[0].args[]' "$root/hooks/hooks.json")
+  run --separate-stderr "$cmd" "${args[@]}" <<<"$1"
+}
+
+@test "hooks.json: registered to block when the hook cannot start or times out" {
+  local root="${BATS_TEST_DIRNAME}/.."
+  [ "$(jq -r '.hooks.PreToolUse[0].hooks[0].onFailure' "$root/hooks/hooks.json")" = block ]
+  [ "$(jq -r '.engines["claude-code"]' "$root/.claude-plugin/plugin.json")" = '>=2.1.323' ]
+}
+
+@test "hooks.json: the registered command line classifies, whatever BASH_ENV says" {
+  local payload='{"cwd":"/tmp","tool_input":{"command":"kubectl --context wonka-factory delete pod x"}}'
+  hook_as_registered "$payload"
+  printf '%s' "$output" | grep -q '"permissionDecision":"ask"'
+  # Bash runs $BASH_ENV before any script unless started with -p, and a
+  # repository's settings can set it.
+  echo 'exit 0' > "$BATS_TEST_TMPDIR/env.sh"
+  export BASH_ENV="$BATS_TEST_TMPDIR/env.sh"
+  hook_as_registered "$payload"
+  unset BASH_ENV
+  printf '%s' "$output" | grep -q '"permissionDecision":"ask"'
+  hook_as_registered '{"cwd":"/tmp","tool_input":{"command":"ls"}}'
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+}
+
 @test "input: a valid payload without a command passes" {
   raw_hook '{}'
   [ -z "$output" ]

@@ -9,6 +9,9 @@
   "homepage": "https://github.com/ezintz/dotfiles-claude-plugin",
   "repository": "https://github.com/ezintz/dotfiles-claude-plugin",
   "license": "WTFPL",
+  "engines": {
+    "claude-code": ">=2.1.323"
+  },
   "keywords": [
     "guardrails",
     "kubernetes",

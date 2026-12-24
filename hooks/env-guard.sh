@@ -43,6 +43,28 @@
 # common path.
 set -u
 
+# Static text only: `ask` has to work when jq, or anything else, does not.
+guard_ask_plain() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard %s, so this command has not been checked. Explicit user confirmation required."}}\n' "$1"
+}
+
+# The classifier runs as a child that has to *say* it is done, because silence
+# is how Claude Code is told a command is fine: a shell that dies on an unset
+# variable or a syntax error in a profile is silent too.
+if [ "${1:-}" != classify ]; then
+  guard_out=''
+  IFS= read -r -d '' guard_out \
+    < <("$BASH" -p "${BASH_SOURCE[0]}" classify 2>/dev/null)
+  case "$guard_out" in
+    '{'*)   printf '%s' "$guard_out" ;;
+    'pass'*) ;;
+    *)      guard_ask_plain 'failed while classifying this command (an internal error)' ;;
+  esac
+  exit 0
+fi
+
+guard_pass() { printf 'pass\n'; exit 0; }
+
 GUARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$GUARD_DIR/guard-lib.sh"
 
@@ -57,16 +79,16 @@ if [ ! -x "$GUARD_JQ" ]; then
   GUARD_BIN_RE=$(sed -n "s/^GUARD_BINS='\(.*\)'/\1/p" "$GUARD_DIR"/guards/*.guard | tr ' \n' '||')
   set -f
   GUARD_BIN_RE="${GUARD_BIN_RE%|}"
-  [ -n "$GUARD_BIN_RE" ] || exit 0
+  [ -n "$GUARD_BIN_RE" ] || exit 1
   if printf '%s' "$GUARD_RAW_INPUT" | grep -qE "(^|[^[:alnum:]_-])($GUARD_BIN_RE)([^[:alnum:]_-]|$)"; then
     printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard cannot classify this command: jq is not installed, so its target cannot be checked. Install jq to restore the guard. Explicit user confirmation required."}}'
+    exit 0
   fi
-  exit 0
+  guard_pass
 fi
 
-# Printed without jq, which is the likeliest thing to have failed here.
 if ! GUARD_INPUT=$(guard_input); then
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard could not read its input (jq failed, or the payload is not the JSON it expects), so this command has not been checked. Explicit user confirmation required."}}'
+  guard_ask_plain 'could not read its input (jq failed, or the payload is not the JSON it expects)'
   exit 0
 fi
 # No newline back means no command field at all (a non-Bash tool call).
@@ -75,9 +97,9 @@ case "$GUARD_INPUT" in
 '*) GUARD_CWD="${GUARD_INPUT%%'
 '*}"; GUARD_CMD="${GUARD_INPUT#*'
 '}" ;;
-  *) exit 0 ;;
+  *) guard_pass ;;
 esac
-[ -n "$GUARD_CMD" ] || exit 0
+[ -n "$GUARD_CMD" ] || guard_pass
 # The project the command runs in, for guard_allowed. Every hook payload
 # carries it; the fallback is for running this script by hand.
 [ -n "$GUARD_CWD" ] || GUARD_CWD="$PWD"
@@ -189,7 +211,8 @@ for f in "$GUARD_DIR"/guards/*.guard; do
   [ -r "$f" ] && GUARD_PROFILES[${#GUARD_PROFILES[@]}]="$f"
 done
 set -f
-[ ${#GUARD_PROFILES[@]} -gt 0 ] || exit 0
+# No profiles means a broken install, not a harmless command.
+[ ${#GUARD_PROFILES[@]} -gt 0 ] || exit 1
 
 guard_is_fn() { declare -F "$1" >/dev/null 2>&1; }
 
@@ -361,4 +384,4 @@ $GUARD_ALL_SEGMENTS
 EOF
 done
 
-exit 0
+guard_pass

@@ -70,7 +70,8 @@ guard_input() {
       else error("cwd or command is not a string") end' 2>/dev/null
 }
 
-# Emit permissionDecision "ask" with <reason> and exit.
+# Emit permissionDecision "ask" with <reason> and exit. No output, should jq
+# fail, is not a pass: env-guard.sh asks whenever its child ends without one.
 guard_ask() {
   "$GUARD_JQ" -cn --arg reason "$1" '{
     hookSpecificOutput: {
