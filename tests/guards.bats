@@ -777,6 +777,118 @@ hook_as_registered() {
   assert_ask 'git push --mirror backup'
 }
 
+# git_fixture — two checkouts of one remote, `onmain` on main and `onfeature` on
+# feature/pancake-stack, and an empty global config. Nothing is ever pushed:
+# the guard only reads them.
+git_fixture() {
+  local d="$BATS_TEST_TMPDIR" r
+  export GIT_CONFIG_NOSYSTEM=1
+  for r in onmain onfeature; do
+    git init -q "$d/$r"
+    git -C "$d/$r" symbolic-ref HEAD refs/heads/main
+    git -C "$d/$r" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x
+    git -C "$d/$r" remote add origin "https://user:hunter2@git.example.com/wonka/$r.git"
+  done
+  git -C "$d/onfeature" checkout -q -b feature/pancake-stack
+  TEST_CWD="$d/onfeature"
+}
+
+@test "git: force and delete inside bundled or shortened options" {
+  assert_ask 'git push -uf origin main'
+  assert_ask 'git push -fu origin main'
+  assert_ask 'git push -qd origin main'
+  assert_ask 'git push --mir origin'
+  assert_ask 'git push --del origin main'
+  assert_ask 'git push --force-w origin main'
+  assert_ask 'git push --signed --force origin main'
+  assert_ask 'git push --force --signed origin main'
+  assert_pass 'git push -uf origin feature/pancake-stack'
+  # git refuses --forc as ambiguous; the f of -of is the value of -o; and
+  # --force-if-includes forces nothing by itself.
+  assert_pass 'git push --forc origin main'
+  assert_pass 'git push -of origin main'
+  assert_pass 'git push --force-if-includes origin main'
+}
+
+@test "git: every refspec counts, not only the last" {
+  assert_ask 'git push --force origin main feature/pancake-stack'
+  assert_ask 'git push origin +main feature/pancake-stack'
+  assert_ask 'git push origin :main feature/pancake-stack'
+  assert_ask 'git push -f origin heads/main'
+  assert_ask 'git push -f git@example.com:wonka/x.git feature/x main'
+  assert_pass 'git push --force origin feature/a feature/b'
+  # The + is on the topic branch; main is pushed the ordinary way.
+  assert_pass 'git push origin main +feature/pancake-stack'
+}
+
+@test "git: a forced push of everything includes the protected branches" {
+  assert_ask 'git push --force --all'
+  assert_ask 'git push --branches -f origin'
+  assert_ask "git push origin '+refs/heads/*:refs/heads/*'"
+  assert_ask 'git push -f origin :'
+  assert_ask "git push --prune origin 'refs/heads/*'"
+  assert_ask 'git push --force --tags'
+  assert_pass 'git push --all'
+  assert_pass 'git push --tags'
+}
+
+@test "git: a push without a branch name is one of the current branch" {
+  git_fixture
+  local m="$BATS_TEST_TMPDIR/onmain"
+  assert_pass 'git push --force'
+  assert_pass 'git push --force-with-lease origin HEAD'
+  assert_pass 'git push -f origin "$(git branch --show-current)"'
+  assert_ask "git -C $m push --force"
+  assert_ask "cd $m && git push --force"
+  assert_ask 'cd ../onmain; git push -f origin @'
+  assert_ask 'cd "$REPO" && git push --force'
+  assert_ask 'git push --force origin "$BRANCH"'
+  assert_pass "git -C $m push"
+  assert_pass "cd $m && git -C ../onfeature push --force"
+  TEST_CWD="$m"
+  assert_ask 'git push --force'
+  assert_ask 'git push --force origin HEAD'
+  assert_ask 'git push -f origin @'
+  assert_ask 'git push -f origin "$(git branch --show-current)"'
+  assert_pass 'git push origin HEAD'
+  assert_pass 'git push --force origin HEAD:feature/x'
+}
+
+@test "git: a topic branch that pushes to main" {
+  git_fixture
+  local f="$BATS_TEST_TMPDIR/onfeature"
+  git -C "$f" update-ref refs/remotes/origin/main HEAD
+  git -C "$f" config push.default upstream
+  git -C "$f" config branch.feature/pancake-stack.remote origin
+  git -C "$f" config branch.feature/pancake-stack.merge refs/heads/main
+  assert_ask 'git push --force'
+  assert_pass 'git push'
+}
+
+@test "git: a forced push through an alias" {
+  git_fixture
+  HOME="$TEST_HOME" git config --global alias.pf 'push --force'
+  HOME="$TEST_HOME" git config --global alias.yolo '!git push --force origin main'
+  HOME="$TEST_HOME" git config --global alias.p push
+  HOME="$TEST_HOME" git config --global alias.lg 'log --oneline'
+  assert_ask 'git pf origin main'
+  assert_ask 'git p -f origin main'
+  assert_ask 'git yolo'
+  assert_ask "git -c alias.x='push --force' x origin main"
+  assert_ask 'git shove --force origin main'
+  assert_pass 'git pf origin feature/pancake-stack'
+  assert_pass 'git p origin main'
+  assert_pass 'git lg main'
+  assert_pass 'git lfs prune --force'
+}
+
+@test "git: the prompt does not print the password in a remote URL" {
+  git_fixture
+  assert_reason 'git push --force origin main' 'git.example.com/wonka/onfeature'
+  run_hook 'git push --force origin main'
+  [[ "$output" != *hunter2* ]]
+}
+
 @test "git: the prompt names the remote the push lands on" {
   assert_reason 'git push --mirror backup' 'backup'
   assert_reason 'git push --force origin develop' 'develop'

@@ -11,6 +11,7 @@
 #   git push --delete origin main           branch deletion
 #   git push origin :main                   the same, in refspec form
 #   git push --mirror                       replaces every ref on the remote
+#   git push --prune                        deletes what has no local branch
 #
 # Nothing local is guarded: `git reset --hard`, `git branch -D`, `git clean -fd`
 # and friends only affect this working copy, and the reflog still has the
@@ -18,106 +19,274 @@
 
 GUARD_BINS='git'
 GUARD_STYLE='vocab'
+GIT_REMOTE=''
 
 # Enough of git's vocabulary that the first exact token match is the real
 # subcommand — so `git commit -m "push the release"` reads as `commit`.
 GUARD_VOCAB='add|am|apply|archive|bisect|blame|branch|checkout|cherry-pick|clean|clone|commit|config|describe|diff|fetch|gc|grep|init|log|merge|mv|notes|pull|push|rebase|reflog|remote|reset|restore|revert|rm|shortlog|show|stash|status|submodule|switch|tag|worktree|cat-file|rev-parse|ls-files|ls-remote|for-each-ref|update-ref|symbolic-ref|show-ref|help|version'
 GUARD_DESTRUCTIVE='push'
-# Global flags and push flags that consume the following word. Booleans must NOT
-# be listed — that would let `push` hide behind a flag.
-GUARD_VALFLAGS='-C|-c|--git-dir|--work-tree|--namespace|--exec-path|-o|--push-option|--receive-pack|--exec|--repo|-m|--message|-F|--file|-u(pstream)?=|--recurse-submodules|--signed|--force-if-includes='
+# git's global flags that consume the following word. Booleans must NOT be
+# listed — that would let `push` hide behind a flag. What follows `push` is
+# read by git_push_parse.
+GUARD_VALFLAGS='-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env|--attr-source'
 
 # Branches whose history other people depend on. Extend for repos that protect
 # something else; the match is anchored, so `feature/main-nav` is not `main`.
 GIT_PROTECTED='main|master|develop|dev|trunk|production|prod|staging|release|release[/-].*|v?[0-9]+\.[0-9]+(\.[0-9]+)?'
 
-guard_classify_extra() {
-  local mode='' ref branch remote
+# Every long option of `git push` (builtin/push.c). git takes any prefix that
+# fits only one of them, so `--mir` mirrors, while `--forc` fits two and fails.
+GIT_PUSH_LONG='verbose quiet repo all branches mirror delete tags dry-run porcelain force force-with-lease force-if-includes recurse-submodules thin receive-pack exec set-upstream progress prune no-verify follow-tags signed atomic push-option ipv4 ipv6'
 
-  [ "$GUARD_SUB" = "push" ] || return 1
-
-  # Parsed up front so guard_resolve_target names the remote this push actually
-  # writes to, on every path out of here — `git push --mirror backup` is not a
-  # push to origin.
-  git_push_operands
-
-  # --mirror replaces every ref on the remote at once; there is no single branch
-  # to check and no safe version of it.
-  if guard_has_flag '--mirror'; then
-    GUARD_ACTION='push --mirror'
-    return 0
-  fi
-
-  if guard_has_flag '--force|-f|--force-with-lease|--force-if-includes'; then
-    mode='force-push'
-  elif guard_has_flag '--delete|-d'; then
-    mode='branch deletion'
-  fi
-
-  # A `+refspec` is a force push spelled the other way, and `:branch` with an
-  # empty source is a deletion. Both are easy to miss looking only at flags.
-  for ref in ${GIT_REFSPECS[@]+"${GIT_REFSPECS[@]}"}; do
-    case "$ref" in
-      +*)  mode="${mode:-force-push}" ;;
-      :?*) mode="${mode:-branch deletion}" ;;
+# git_push_long <name> — the full name into $GIT_LONG, empty if git refuses it.
+git_push_long() {
+  local o
+  GIT_LONG=''
+  for o in $GIT_PUSH_LONG; do
+    [ "$o" = "$1" ] && { GIT_LONG="$o"; return 0; }
+  done
+  for o in $GIT_PUSH_LONG; do
+    case "$o" in
+      "$1"*) [ -z "$GIT_LONG" ] || { GIT_LONG=''; return 0; }
+             GIT_LONG="$o" ;;
     esac
   done
+}
 
-  # An ordinary push. This is the common case and it is not the guard's business.
-  [ -n "$mode" ] || return 1
+# git_push_parse — the words after `push` into GIT_REMOTE, GIT_REFSPECS[] and
+# GIT_FLAGS (` force delete … `). The first operand is always the repository,
+# whatever it looks like.
+git_push_parse() {
+  local i=$((GUARD_SUB_IDX + 1)) n=${#GUARD_ARGS[@]} t j c plain=0 have_remote=0
+  GIT_REMOTE=''; GIT_FLAGS=' '; GIT_REFSPECS=()
+  while [ $i -lt $n ]; do
+    t="${GUARD_ARGS[$i]}"
+    i=$((i + 1))
+    if [ $plain -eq 0 ]; then
+      case "$t" in
+        --) plain=1; continue ;;
+        --*)
+          c="${t#--}"
+          git_push_long "${c%%=*}"
+          GIT_FLAGS="$GIT_FLAGS$GIT_LONG "
+          case "$t" in *=*) c="${t#*=}" ;; *) c='' ;; esac
+          case "$GIT_LONG" in
+            repo|receive-pack|exec|push-option|recurse-submodules)
+              [ -n "$c" ] || { c="${GUARD_ARGS[$i]:-}"; i=$((i + 1)); }
+              [ "$GIT_LONG" = repo ] && [ $have_remote -eq 0 ] && GIT_REMOTE="$c" ;;
+          esac
+          continue ;;
+        -?*)
+          j=1
+          while [ $j -lt ${#t} ]; do
+            c="${t:$j:1}"
+            j=$((j + 1))
+            case "$c" in
+              f) GIT_FLAGS="${GIT_FLAGS}force " ;;
+              d) GIT_FLAGS="${GIT_FLAGS}delete " ;;
+              o) [ $j -lt ${#t} ] || i=$((i + 1)); break ;;
+            esac
+          done
+          continue ;;
+      esac
+    fi
+    if [ $have_remote -eq 0 ]; then
+      have_remote=1; GIT_REMOTE="$t"
+    else
+      GIT_REFSPECS[${#GIT_REFSPECS[@]}]="$t"
+    fi
+  done
+}
 
-  branch=$(git_push_branch)
-  [[ "$branch" =~ ^($GIT_PROTECTED)$ ]] || return 1
+# git_here <git-args>… — git in the repository this invocation works on, or
+# non-zero when which one that is cannot be told.
+GIT_WORK=''
+git_here() {
+  [ -n "$GIT_WORK" ] || return 1
+  git -C "$GIT_WORK" "$@" 2>/dev/null
+}
 
-  GUARD_ACTION="$mode of ${GIT_REMOTE:-origin}/$branch"
+# git_current_branches — the branches a push without a refspec, or of HEAD,
+# lands on, one per line: the checked-out one and, since push.default can send
+# it to an upstream of another name, what git says it pushes to.
+git_current_branches() {
+  local b
+  b=$(git_here rev-parse --abbrev-ref HEAD) && [ "$b" != HEAD ] || return 1
+  printf '%s\n' "$b"
+  [ "${1:-}" = head ] && return 0
+  [ "$(git_here config --get push.default)" = matching ] && printf '*\n'
+  b=$(git_here rev-parse --abbrev-ref '@{push}') && printf '%s\n' "${b#*/}"
   return 0
 }
 
-# git_push_operands — split the operands of `git push` into GIT_REMOTE and
-# GIT_REFSPECS[]. Read through guard_arg_at so the scan starts after `push` and
-# skips flag values: in `git -C /tmp/repo push --force origin main` the `-C`
-# value is a path, not the remote.
-git_push_operands() {
-  local i=1 t
-  GIT_REMOTE=''
-  GIT_REFSPECS=()
-  while t=$(guard_arg_at $i "$GUARD_VALFLAGS"); do
-    [ -n "$t" ] || break
-    if [ $i -eq 1 ]; then
-      # The first operand is the remote unless it is already a refspec.
+# guard_prepare — finds the repository and resolves an alias before the
+# vocabulary is consulted. 0 means the push is already known to need asking.
+#
+# `git pf origin main`, with pf = `push --force`, shows no push and no force on
+# the command line. The alias is looked up with git itself. A word that is
+# neither a command listed above nor an alias here may be a git-<word> on the
+# PATH, so there only a force flag next to a protected branch asks.
+guard_prepare() {
+  local i=0 n t sub='' exp hops=0 inline=0 forced=0
+  local -a rest
+  GIT_WORK="$GUARD_SEG_DIR"
+  guard_is_remote_wrapper && GIT_WORK=''
+  while [ $hops -lt 5 ]; do
+    hops=$((hops + 1))
+    n=${#GUARD_ARGS[@]}; i=0; sub=''
+    while [ $i -lt $n ]; do
+      t="${GUARD_ARGS[$i]}"
       case "$t" in
-        *:*|+*) ;;
-        *) GIT_REMOTE="$t"; i=$((i + 1)); continue ;;
+        -C)
+          i=$((i + 1)); t="${GUARD_ARGS[$i]:-}"
+          # Once per invocation: after an alias the same words come round again.
+          if [ $hops -eq 1 ]; then
+            case "$t" in
+              *'$'*|*'`'*|'') GIT_WORK='' ;;
+              "~/"*) GIT_WORK="$HOME/${t#\~/}" ;;
+              /*) GIT_WORK="$t" ;;
+              *)  [ -z "$GIT_WORK" ] || GIT_WORK="$GIT_WORK/$t" ;;
+            esac
+          fi ;;
+        -c)
+          i=$((i + 1))
+          case "${GUARD_ARGS[$i]:-}" in alias.*) inline=1 ;; esac ;;
+        --git-dir|--work-tree|--namespace|--config-env|--attr-source)
+          case "$t" in --git-dir|--work-tree) GIT_WORK='' ;; esac
+          i=$((i + 1)) ;;
+        --git-dir=*|--work-tree=*) GIT_WORK='' ;;
+        -*) ;;
+        *) sub="$t"; break ;;
       esac
+      i=$((i + 1))
+    done
+    [ -n "$sub" ] || return 1
+    if [ $inline -eq 1 ]; then
+      # Its quotes are gone by now, so where the alias ends is anyone's guess.
+      exp=''
+      break
     fi
-    GIT_REFSPECS[${#GIT_REFSPECS[@]}]="$t"
-    i=$((i + 1))
+    [[ "$sub" =~ ^($GUARD_VOCAB)$ ]] && return 1
+    exp=$(git_here config --get "alias.$sub") || exp=''
+    [ -n "$exp" ] || break
+    case "$exp" in '!'*) break ;; esac
+    guard_tokenize "$exp"
+    rest=()
+    [ $i -gt 0 ] && rest=("${GUARD_ARGS[@]:0:$i}")
+    rest=(${rest[@]+"${rest[@]}"} ${GUARD_TOKENS[@]+"${GUARD_TOKENS[@]}"})
+    [ $((i + 1)) -lt $n ] && rest=("${rest[@]}" "${GUARD_ARGS[@]:$((i + 1))}")
+    GUARD_ARGS=("${rest[@]}")
   done
-}
 
-# git_push_branch — the branch the push writes to: the destination half of the
-# last refspec, or the current branch when the push has no explicit refspec.
-git_push_branch() {
-  local n=${#GIT_REFSPECS[@]} branch
-  if [ $n -gt 0 ]; then
-    branch="${GIT_REFSPECS[$((n - 1))]}"
-    branch="${branch#+}"
-    case "$branch" in *:*) branch="${branch##*:}" ;; esac   # src:dst -> dst
-    printf '%s' "${branch#refs/heads/}"
+  t=" ${GUARD_ARGS[*]} $exp "
+  [[ "$t" =~ [[:space:]](-[a-zA-Z]*f[a-zA-Z]*|--force[a-z=-]*|--mirror|--delete|\+[^[:space:]]+)[[:space:]\"\'] ]] && forced=1
+  [ $forced -eq 1 ] || return 1
+  if [ $inline -eq 1 ] || [ -n "$exp" ]; then
+    [[ "$t" == *push* ]] || return 1
+    GUARD_ACTION="push through the alias \"$sub\""
     return 0
   fi
-  git rev-parse --abbrev-ref HEAD 2>/dev/null || true
+  while [ $i -lt $n ]; do
+    t="${GUARD_ARGS[$i]}"
+    t="${t#+}"; t="${t##*:}"
+    if [[ "$t" =~ ^($GIT_PROTECTED)$ ]]; then
+      GUARD_ACTION="$sub (not a git command the guard knows) with a force flag on $t"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+guard_classify_extra() {
+  local ref mode force=0 del=0 dst b
+
+  [ "$GUARD_SUB" = "push" ] || return 1
+  git_push_parse
+
+  # --mirror replaces every ref on the remote at once; there is no single branch
+  # to check and no safe version of it.
+  case "$GIT_FLAGS" in *' mirror '*) GUARD_ACTION='push --mirror'; return 0 ;; esac
+  case "$GIT_FLAGS" in
+    *' prune '*) GUARD_ACTION="push --prune (deletes every branch on ${GIT_REMOTE:-the remote} with no local counterpart)"; return 0 ;;
+  esac
+  # --force-if-includes only tightens --force-with-lease and forces nothing.
+  case "$GIT_FLAGS" in *' force '*|*' force-with-lease '*) force=1 ;; esac
+  case "$GIT_FLAGS" in *' delete '*) del=1 ;; esac
+  if [ $force -eq 1 ]; then
+    case "$GIT_FLAGS" in
+      *' all '*|*' branches '*) GUARD_ACTION='force-push of every branch'; return 0 ;;
+      *' tags '*)               GUARD_ACTION='force-push of every tag'; return 0 ;;
+    esac
+  fi
+
+  if [ ${#GIT_REFSPECS[@]} -eq 0 ]; then
+    [ $force -eq 1 ] || return 1
+    git_guarded_branch 'force-push' '' ; return $?
+  fi
+
+  for ref in "${GIT_REFSPECS[@]}"; do
+    mode=''
+    [ $force -eq 1 ] && mode='force-push'
+    [ $del -eq 1 ] && mode='branch deletion'
+    # A `+refspec` is a force push spelled the other way, and `:branch` with an
+    # empty source is a deletion. Both are easy to miss looking only at flags.
+    case "$ref" in
+      tag|^*) continue ;;                          # `tag <name>`; exclusions
+      +*) mode="${mode:-force-push}"; ref="${ref#+}" ;;
+    esac
+    case "$ref" in :?*) mode='branch deletion' ;; esac
+    [ -n "$mode" ] || continue
+    dst="${ref##*:}"
+    # A lone `:` pushes every branch that exists on both sides.
+    [ -n "$dst" ] || dst='*'
+    git_guarded_branch "$mode" "$dst" && return 0
+  done
+  # An ordinary push, or one of the user's own branches: the common case, and
+  # not the guard's business.
+  return 1
+}
+
+# git_guarded_branch <mode> <destination> — 0, with GUARD_ACTION set, when the
+# destination is protected or cannot be told. An empty one stands for a push
+# without a refspec.
+git_guarded_branch() {
+  local mode="$1" dst="$2" b branches
+  case "$dst" in
+    # The cut-off start of "$(git branch --show-current)", the usual way to
+    # spell one's own branch in a script.
+    '$') [[ "$GUARD_RAW_CMD" =~ \$\(git\ (branch\ --show-current|rev-parse\ --abbrev-ref\ HEAD|symbolic-ref\ --short\ HEAD)\) ]] && dst=HEAD ;;
+  esac
+  case "$dst" in
+    '')     branches=$(git_current_branches) || branches='?' ;;
+    HEAD|@) branches=$(git_current_branches head) || branches='?' ;;
+    *)      branches="$dst" ;;
+  esac
+  while IFS= read -r b; do
+    b="${b#refs/}"; b="${b#heads/}"; b="${b#tags/}"
+    case "$b" in
+      '?')           b='a branch that cannot be determined from here' ;;
+      *'*'*)         b="every branch matching $b" ;;
+      *'$'*|*'`'*)   b="$b (known only once the shell expands it)" ;;
+      *) [[ "$b" =~ ^($GIT_PROTECTED)$ ]] || continue
+         b="${GIT_REMOTE:-origin}/$b" ;;
+    esac
+    GUARD_ACTION="$mode of $b"
+    return 0
+  done <<EOF
+$branches
+EOF
+  return 1
 }
 
 guard_resolve_target() {
   local url
-  url=$(git remote get-url "${GIT_REMOTE:-origin}" 2>/dev/null || true)
-  if [ -n "$url" ]; then
-    url="${url#*://}"; url="${url#*@}"; url="${url%.git}"
-    printf '%s' "$url" | tr ':' '/'
-  else
-    printf '%s' "${GIT_REMOTE:-origin}"
-  fi
+  url=$(git_here remote get-url --push "${GIT_REMOTE:-origin}") || url="${GIT_REMOTE:-origin}"
+  # A URL can carry a password; the prompt must not.
+  case "$url" in *://*) url="${url#*://}" ;; esac
+  case "$url" in *@*) url="${url#*@}" ;; esac
+  url="${url%.git}"
+  printf '%s' "$url" | tr ':' '/'
 }
 
 guard_reason() {

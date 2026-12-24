@@ -30,6 +30,8 @@
 #                           the default check. sql style: required — it IS the
 #                           classifier, since there is no vocab/positional verb
 #                           to fall back to (see mysql.guard/psql.guard).
+#   guard_prepare()         vocab: optional, runs before the subcommand is looked
+#                           up and may rewrite GUARD_ARGS; 0 = destructive
 #   guard_reason()          optional; prints the whole prompt reason, given the
 #                           resolved target as $1
 #
@@ -240,7 +242,7 @@ guard_is_fn() { declare -F "$1" >/dev/null 2>&1; }
 # previous one defined has to go first — otherwise a profile without a
 # guard_classify_extra silently inherits the last one's.
 guard_profile_reset() {
-  unset -f guard_classify_extra guard_resolve_target guard_reason
+  unset -f guard_classify_extra guard_resolve_target guard_reason guard_prepare
   GUARD_BINS=''
   GUARD_BIN=''
   GUARD_STYLE='vocab'
@@ -256,6 +258,9 @@ guard_profile_reset() {
   GUARD_SEG=''
   GUARD_SRC=''
   GUARD_HELP_TOKENS='--help|-h|-help'
+  GUARD_SQL_REST=''
+  # Where a `cd` earlier in the command has moved to; empty when unknown.
+  GUARD_SEG_DIR="$GUARD_CWD"
 }
 
 guard_default_reason() {
@@ -274,6 +279,7 @@ guard_classify() {
       # Exact token match against the tool's full vocabulary, so a read-only
       # subcommand shields everything after it: `helm template test chart` is a
       # template render, not `helm test`.
+      guard_is_fn guard_prepare && guard_prepare && return 0
       guard_subcommand "$GUARD_VOCAB" "$GUARD_VALFLAGS" || return 1
       if guard_is_fn guard_classify_extra; then
         guard_classify_extra; rc=$?
@@ -358,9 +364,6 @@ for guard_profile in "${GUARD_PROFILES[@]}"; do
   # production apply -f b.yml` gets the production apply approved on the
   # strength of the local one.
   GUARD_SRC=''
-  GUARD_SQL_REST=''
-  # Where a `cd` earlier in the command has moved to; empty when unknown.
-  GUARD_SEG_DIR="$GUARD_CWD"
   while IFS= read -r guard_seg; do
     [ -n "$guard_seg" ] || continue
     # Provenance marker from one of the expanders: everything after it came out
