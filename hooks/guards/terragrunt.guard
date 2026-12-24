@@ -71,7 +71,8 @@ guard_resolve_target() {
   dir=$(guard_flag_value '--working-dir|--terragrunt-working-dir')
   [ -n "$dir" ] || dir="$PWD"
 
-  ws=$(guard_env_value 'TF_WORKSPACE')
+  ws=''
+  guard_assigned 'TF_WORKSPACE' && ws="${GUARD_VALUES[*]}"
   [ -n "$ws" ] || ws="${TF_WORKSPACE:-}"
 
   if [ -n "$ws" ]; then

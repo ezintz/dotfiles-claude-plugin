@@ -1,0 +1,41 @@
+# dropdb / pg_restore — the PostgreSQL client programs that destroy data
+# without a line of SQL to read. Same connection options, and the same rules
+# for what counts as local, as psql.guard.
+
+. "$GUARD_DIR/guards/_sql.sh"
+
+GUARD_BINS='dropdb pg_restore'
+GUARD_STYLE='sql'
+GUARD_HELP_TOKENS='--help|-\?'
+GUARD_REASON_TAIL='Only a host shown to be this machine passes; explicit user confirmation required.'
+
+guard_classify_extra() {
+  case "$GUARD_BIN" in
+    dropdb)
+      GUARD_SQL_SHORT='hhpoU.'
+      GUARD_SQL_LONG='host:h:2 port:o:1 username:.:1 maintenance-db:d:1' ;;
+    pg_restore)
+      GUARD_SQL_SHORT='hhpoddU.f.F.I.j.L.n.N.P.S.t.T.'
+      GUARD_SQL_LONG='host:h:2 port:o:1 dbname:d:2 username:.:3 file:.:2 format:.:2 index:.:2 jobs:.:1 use-list:.:5 schema:.:6 exclude-schema:.:9 function:.:2 superuser:.:2 table:.:2 trigger:.:2 role:.:2 section:.:2 filter:.:3' ;;
+  esac
+  guard_sql_locate
+  guard_sql_parse || { GUARD_ACTION='invocation (which could not be read)'; return 0; }
+
+  case "$GUARD_BIN" in
+    dropdb)
+      [ ${#GUARD_SQL_OPERANDS[@]} -gt 0 ] || return 1
+      GUARD_ACTION="of database ${GUARD_SQL_OPERANDS[0]}"
+      return 0 ;;
+    pg_restore)
+      # Without -d it writes a script to standard output and touches nothing.
+      case "$GUARD_SQL_FLAGS " in *' -d '*|*' --db'*) ;; *) return 1 ;; esac
+      case "$GUARD_SQL_FLAGS " in
+        *' -c '*|*' --cl'*) GUARD_ACTION='--clean (drops what it restores first)'; return 0 ;;
+      esac
+      return 1 ;;
+  esac
+}
+
+guard_resolve_target() { guard_sql_target 'PGHOST|PGHOSTADDR|PGSERVICE'; }
+
+GUARD_SAFE_TARGET="$GUARD_SQL_SAFE"

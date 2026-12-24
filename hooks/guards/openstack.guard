@@ -25,7 +25,7 @@ GUARD_REASON_TAIL='OpenStack has no local-safe target; explicit user confirmatio
 # one gets approved.
 guard_resolve_target() {
   local seg="$GUARD_SEG" cloud
-  cloud=$(printf '%s' "$seg" | grep -oE -- '--os-cloud[= ][^[:space:]]+' | head -n1 | sed -E 's/^--os-cloud[= ]//' | tr -d '"'"'"'')
+  cloud=$(guard_flag_value '--os-cloud')
   if [ -z "$cloud" ]; then
     cloud=$(printf '%s' "$seg" | grep -oE '(^|[;&|[:space:]])OS_CLOUD(_NAME)?=[^[:space:]]+' | head -n1 | sed -E 's/.*OS_CLOUD(_NAME)?=//' | tr -d '"'"'"'')
   fi

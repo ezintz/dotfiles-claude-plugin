@@ -1,0 +1,61 @@
+# tmux — force confirmation before killing the tmux server, or a session on the
+# server this shell runs in.
+#
+# Claude Code is often started inside tmux, and then the default server holds
+# the user's open shells and Claude's own session: `tmux kill-server`, meant to
+# clean up after a test, ends all of them at once. A scratch server has to be
+# named with -L or -S on every call. Setting TMUX_TMPDIR is not enough: inside
+# tmux the client takes its socket from $TMUX and never looks at TMUX_TMPDIR.
+
+GUARD_BINS='tmux'
+GUARD_STYLE='positional'
+
+# tmux accepts any unambiguous prefix of a command name; `kill-se` is the
+# longest one kill-server and kill-session share, and tmux refuses it.
+# kill-window and kill-pane stay out: they end one task, not the user's shells.
+GUARD_DESTRUCTIVE='kill-ser|kill-serv|kill-serve|kill-server|kill-ses|kill-sess|kill-sessi|kill-sessio|kill-session'
+# new-session is absent on purpose: its operand is a command line it runs.
+GUARD_READONLY='ls|list-sessions|lsc|list-clients|lsp|list-panes|lsw|list-windows|lsk|list-keys|lscm|list-commands|lsb|list-buffers|has|has-session|show|show-options|showw|show-window-options|showenv|show-environment|showmsgs|show-messages|showb|show-buffer|display|display-message|capturep|capture-pane|rename|rename-session|renamew|rename-window|start|start-server'
+# tmux's own flags that take no value (usage: tmux [-2CDhlNuVv] …).
+GUARD_BOOLS='-[2CDhlNuVv]+'
+GUARD_SAFE_TARGET='^isolated '
+GUARD_REASON_TAIL='It holds the terminals and sessions the user is working in. A test server needs `tmux -L <name>` or `-S <path>` on every call; TMUX_TMPDIR alone still reaches this one.'
+
+guard_classify_extra() {
+  # `tmux ls \; kill-server` is one invocation; the segmenter cuts it at the
+  # `;`, so what follows is only visible in the whole command.
+  case "$GUARD_SEG" in *\\) ;; *) return 2 ;; esac
+  [[ "$GUARD_CMD" =~ \\\;[[:space:]]*(kill-se[rs][a-z]*) ]] || return 2
+  GUARD_ACTION="${BASH_REMATCH[1]}"
+  return 0
+}
+
+# Only options before the command name select the server: in
+# `tmux resize-pane -L 5` the -L is a direction.
+guard_resolve_target() {
+  local i=0 n=${#GUARD_ARGS[@]} t live="${TMUX:-}" sock=''
+  if guard_is_remote_wrapper; then
+    printf 'tmux (remote via %s)' "$GUARD_HEAD"; return 0
+  fi
+  live="${live%%,*}"
+  while [ $i -lt $n ]; do
+    t="${GUARD_ARGS[$i]}"
+    [[ "$t" =~ ^-[2CDhlNuVv]*([cfLST]?)(.*)$ ]] || break
+    if [ -n "${BASH_REMATCH[1]}" ]; then
+      sock="${BASH_REMATCH[2]}"
+      if [ -z "$sock" ]; then i=$((i + 1)); sock="${GUARD_ARGS[$i]:-}"; fi
+      case "${BASH_REMATCH[1]}" in
+        L) [ -n "$sock" ] && [ "$sock" != default ] && [ "$sock" != "${live##*/}" ] \
+             && { printf 'isolated server (-L %s)' "$sock"; return 0; } ;;
+        S) [ -n "$sock" ] && [ "$sock" != "$live" ] && [ "${sock##*/}" != default ] \
+             && { printf 'isolated server (-S %s)' "$sock"; return 0; } ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "$live" ]; then
+    printf 'the tmux server this session runs in (%s)' "$live"
+  else
+    printf 'the default tmux server (%s/tmux-%s/default)' "${TMUX_TMPDIR:-/tmp}" "$(id -u)"
+  fi
+}

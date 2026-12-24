@@ -36,7 +36,7 @@ guard_resolve_target() {
     printf 'core mode -> kube-context %s' "${kctx:-unknown}"
     return 0
   fi
-  server=$(printf '%s' "$seg" | grep -oE -- '--server[= ][^[:space:]]+' | head -n1 | sed -E 's/^--server[= ]//' | tr -d '"'"'"'')
+  server=$(guard_flag_value '--server')
   if [ -z "$server" ]; then
     server=$(printf '%s' "$seg" | grep -oE '(^|[;&|[:space:]])ARGOCD_SERVER=[^[:space:]]+' | head -n1 | sed -E 's/.*ARGOCD_SERVER=//' | tr -d '"'"'"'')
   fi
@@ -48,7 +48,7 @@ guard_resolve_target() {
   fi
   # Fall back to current-context from the argocd config file
   # (--config overrides the default location).
-  cfg=$(printf '%s' "$seg" | grep -oE -- '--config[= ][^[:space:]]+' | head -n1 | sed -E 's/^--config[= ]//' | tr -d '"'"'"'')
+  cfg=$(guard_flag_value '--config')
   [ -n "$cfg" ] || cfg="${ARGOCD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/argocd/config}"
   ctx=""
   if [ -r "$cfg" ]; then

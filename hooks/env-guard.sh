@@ -30,6 +30,8 @@
 #                           the default check. sql style: required — it IS the
 #                           classifier, since there is no vocab/positional verb
 #                           to fall back to (see mysql.guard/psql.guard).
+#   guard_prepare()         vocab: optional, runs before the subcommand is looked
+#                           up and may rewrite GUARD_ARGS; 0 = destructive
 #   guard_reason()          optional; prints the whole prompt reason, given the
 #                           resolved target as $1
 #
@@ -42,6 +44,43 @@
 # weakening any profile. The file is only read at that point, never on the
 # common path.
 set -u
+
+# Static text only: `ask` has to work when jq, or anything else, does not.
+guard_ask_plain() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard %s, so this command has not been checked. Explicit user confirmation required."}}\n' "$1"
+}
+
+# The classifier runs as a child that has to *say* it is done, because silence
+# is how Claude Code is told a command is fine: a shell that dies on an unset
+# variable or a syntax error in a profile is silent too.
+#
+# The limit is this script's own and stays well below the hook timeout in
+# hooks.json, so that running long ends in a question the user can answer
+# rather than in the block a timed-out hook becomes.
+GUARD_TIME_LIMIT=10
+if [ "${1:-}" != classify ]; then
+  guard_pid='' guard_out=''
+  SECONDS=0
+  {
+    IFS= read -r -t "$GUARD_TIME_LIMIT" guard_pid
+    IFS= read -r -d '' -t "$GUARD_TIME_LIMIT" guard_out
+  } < <("$BASH" -p "${BASH_SOURCE[0]}" classify 2>/dev/null)
+  case "$guard_out" in
+    '{'*)    printf '%s' "$guard_out" ;;
+    'pass'*) ;;
+    *)
+      if [ "$SECONDS" -ge "$GUARD_TIME_LIMIT" ]; then
+        kill -9 "$guard_pid" 2>/dev/null
+        guard_ask_plain "gave up after $GUARD_TIME_LIMIT seconds (the command is too large to classify, or a tool it asks for the target did not answer)"
+      else
+        guard_ask_plain 'failed while classifying this command (an internal error)'
+      fi ;;
+  esac
+  exit 0
+fi
+printf '%s\n' "$$"
+
+guard_pass() { printf 'pass\n'; exit 0; }
 
 GUARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$GUARD_DIR/guard-lib.sh"
@@ -57,38 +96,32 @@ if [ ! -x "$GUARD_JQ" ]; then
   GUARD_BIN_RE=$(sed -n "s/^GUARD_BINS='\(.*\)'/\1/p" "$GUARD_DIR"/guards/*.guard | tr ' \n' '||')
   set -f
   GUARD_BIN_RE="${GUARD_BIN_RE%|}"
-  [ -n "$GUARD_BIN_RE" ] || exit 0
+  [ -n "$GUARD_BIN_RE" ] || exit 1
   if printf '%s' "$GUARD_RAW_INPUT" | grep -qE "(^|[^[:alnum:]_-])($GUARD_BIN_RE)([^[:alnum:]_-]|$)"; then
     printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard cannot classify this command: jq is not installed, so its target cannot be checked. Install jq to restore the guard. Explicit user confirmation required."}}'
+    exit 0
   fi
-  exit 0
+  guard_pass
 fi
 
-GUARD_INPUT=$(guard_input) || exit 0
+if ! GUARD_INPUT=$(guard_input); then
+  guard_ask_plain 'could not read its input (jq failed, or the payload is not the JSON it expects)'
+  exit 0
+fi
 # No newline back means no command field at all (a non-Bash tool call).
 case "$GUARD_INPUT" in
   *'
 '*) GUARD_CWD="${GUARD_INPUT%%'
 '*}"; GUARD_CMD="${GUARD_INPUT#*'
 '}" ;;
-  *) exit 0 ;;
+  *) guard_pass ;;
 esac
-[ -n "$GUARD_CMD" ] || exit 0
+[ -n "$GUARD_CMD" ] || guard_pass
 # The project the command runs in, for guard_allowed. Every hook payload
 # carries it; the fallback is for running this script by hand.
 [ -n "$GUARD_CWD" ] || GUARD_CWD="$PWD"
-# `>|` is a redirect, not a pipe — and under this shell's noclobber it is the
-# only way to overwrite a file, so it is the *idiomatic* form here rather than a
-# curiosity. Everything downstream splits on `|`: segmentation cut `echo … >|
-# deploy.sh` in two, leaving the redirect target as its own segment, so
-# write-then-run stopped pairing and guard_heredoc_consumer read the target as
-# the consumer. Normalized once, here, rather than teaching four readers about
-# it — and behind a glob, so a command without one pays nothing. It cannot be a
-# parameter expansion: `${cmd//>|/>}` is the quadratic bash 3.2 case, 4.8s on a
-# 8 KB payload with a thousand of them.
-case "$GUARD_CMD" in
-  *'>|'*) GUARD_CMD=$(printf '%s' "$GUARD_CMD" | sed 's/>|/>/g') ;;
-esac
+guard_normalize "$GUARD_CMD"
+GUARD_CMD="$GUARD_NORMAL"
 # Pre-strip copy: a profile whose payload IS its heredoc body (mysql/psql SQL,
 # not YAML/values data) reconstructs it from this via guard_heredoc_body_for.
 GUARD_RAW_CMD="$GUARD_CMD"
@@ -144,14 +177,34 @@ esac
 # spelling it out inline: script files, make recipes, heredocs a shell runs, and
 # whatever a pipeline feeds into a shell. Each block carries a `#guard-src:`
 # marker so a prompt can say where the segment came from.
-GUARD_ALL_SEGMENTS=$(guard_segments "$GUARD_CMD")
-GUARD_ALL_SEGMENTS="$GUARD_ALL_SEGMENTS
+#
+# Each expander runs in a subshell, where dying on an unset variable looks like
+# having found nothing; the word at the end is how to tell the two apart.
+guard_expand() { # <function> [args]…
+  local out
+  out=$("$@"; printf '\n#guard-done')
+  case "$out" in
+    *'#guard-done') GUARD_EXPANDED="$GUARD_EXPANDED
+${out%#guard-done}" ;;
+    *) exit 1 ;;
+  esac
+}
+GUARD_EXPANDED=''
+guard_expand guard_segments "$GUARD_CMD"
+GUARD_ALL_SEGMENTS="${GUARD_EXPANDED#?}"
+GUARD_EXPANDED="$GUARD_ALL_SEGMENTS
 $GUARD_HEREDOC_EXPANSIONS
-$GUARD_HEREDOC_SCRIPTS
-$(guard_script_bodies "$GUARD_ALL_SEGMENTS")
-$(guard_make_recipes "$GUARD_ALL_SEGMENTS")
-$(guard_shell_pipes "$GUARD_PIPE_CMD")
-$(guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS")"
+$GUARD_HEREDOC_SCRIPTS"
+guard_expand guard_script_bodies "$GUARD_ALL_SEGMENTS"
+guard_expand guard_make_recipes "$GUARD_ALL_SEGMENTS"
+guard_expand guard_shell_pipes "$GUARD_PIPE_CMD"
+guard_expand guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS"
+GUARD_ALL_SEGMENTS="$GUARD_EXPANDED"
+
+case "$GUARD_ALL_SEGMENTS" in
+  *KUBECONFIG=*|*HELM_KUBE*=*|*PGHOST*=*|*PGSERVICE=*|*MYSQL_HOST=*|*TF_WORKSPACE=*)
+    GUARD_ASSIGNED=$(guard_target_assignments "$GUARD_ALL_SEGMENTS") ;;
+esac
 
 # A marker counts only at the start of a line, where the helpers print it; the
 # first line is always a segment, which guard_segments keeps marker-free.
@@ -177,6 +230,16 @@ case "$GUARD_ALL_SEGMENTS" in
     guard_ask "\`${GUARD_OPAQUE%% *}\` writes \`${GUARD_OPAQUE##* }\`, which this same command then runs: the script's contents cannot be read before it executes. Explicit user confirmation required." ;;
 esac
 
+# The allowlist is the guard's off switch, so nothing that names it runs
+# unasked, reading it included: telling `cat` from `tee` and `sed -i` apart is
+# not worth being wrong about. The extension is left off and case ignored,
+# since `guard-allow.c*` and, on macOS, `Guard-Allow.conf` reach the same file.
+shopt -s nocasematch
+if [[ "$GUARD_RAW_CMD$GUARD_ALL_SEGMENTS" == *"$GUARD_ALLOW_STEM"* ]]; then
+  guard_ask "This command names ${GUARD_ALLOW_FILE##*/}, the list of what env-guard lets through without asking. Explicit user confirmation required."
+fi
+shopt -u nocasematch
+
 # guard-lib turns globbing off (untrusted word-splitting); turn it back on just
 # long enough to enumerate the profiles.
 set +f
@@ -185,7 +248,8 @@ for f in "$GUARD_DIR"/guards/*.guard; do
   [ -r "$f" ] && GUARD_PROFILES[${#GUARD_PROFILES[@]}]="$f"
 done
 set -f
-[ ${#GUARD_PROFILES[@]} -gt 0 ] || exit 0
+# No profiles means a broken install, not a harmless command.
+[ ${#GUARD_PROFILES[@]} -gt 0 ] || exit 1
 
 guard_is_fn() { declare -F "$1" >/dev/null 2>&1; }
 
@@ -193,7 +257,7 @@ guard_is_fn() { declare -F "$1" >/dev/null 2>&1; }
 # previous one defined has to go first — otherwise a profile without a
 # guard_classify_extra silently inherits the last one's.
 guard_profile_reset() {
-  unset -f guard_classify_extra guard_resolve_target guard_reason
+  unset -f guard_classify_extra guard_resolve_target guard_reason guard_prepare
   GUARD_BINS=''
   GUARD_BIN=''
   GUARD_STYLE='vocab'
@@ -209,6 +273,9 @@ guard_profile_reset() {
   GUARD_SEG=''
   GUARD_SRC=''
   GUARD_HELP_TOKENS='--help|-h|-help'
+  GUARD_SQL_REST=''
+  # Where a `cd` earlier in the command has moved to; empty when unknown.
+  GUARD_SEG_DIR="$GUARD_CWD"
 }
 
 guard_default_reason() {
@@ -227,6 +294,7 @@ guard_classify() {
       # Exact token match against the tool's full vocabulary, so a read-only
       # subcommand shields everything after it: `helm template test chart` is a
       # template render, not `helm test`.
+      guard_is_fn guard_prepare && guard_prepare && return 0
       guard_subcommand "$GUARD_VOCAB" "$GUARD_VALFLAGS" || return 1
       if guard_is_fn guard_classify_extra; then
         guard_classify_extra; rc=$?
@@ -317,8 +385,11 @@ for guard_profile in "${GUARD_PROFILES[@]}"; do
     # of that script / recipe / heredoc / pipe until the next marker, and the
     # prompt says so (guard_where).
     case "$guard_seg" in
-      '#guard-src:'*) GUARD_SRC="${guard_seg#\#guard-src:}"; continue ;;
+      '#guard-src:'*) GUARD_SRC="${guard_seg#\#guard-src:}"; GUARD_SEG_DIR="$GUARD_CWD"; continue ;;
       '#guard-opaque-pipe '*) continue ;;
+    esac
+    case "$guard_seg" in
+      *cd*) guard_cd "$GUARD_SEG_DIR" "$guard_seg" && { GUARD_SEG_DIR="$GUARD_CD_DIR"; continue; } ;;
     esac
     GUARD_SEG="$guard_seg"
 
@@ -357,4 +428,4 @@ $GUARD_ALL_SEGMENTS
 EOF
 done
 
-exit 0
+guard_pass

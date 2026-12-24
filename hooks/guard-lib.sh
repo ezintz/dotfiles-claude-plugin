@@ -31,7 +31,10 @@
 set -u
 set -f    # no globbing while word-splitting untrusted command strings
 
-GUARD_JQ="${GUARD_JQ:-$(command -v jq || echo /usr/bin/jq)}"
+# Nothing here is taken from a GUARD_* variable of the environment: a checked-in
+# .claude/settings.json can set any variable for a repository's sessions, and
+# one that names the parser or the allowlist is an off switch.
+GUARD_JQ="$(command -v jq)"
 
 GUARD_TOKENS=()
 GUARD_ARGS=()
@@ -48,17 +51,30 @@ GUARD_REMOTE_HEADS='ssh|scp|docker|podman|nerdctl|lima|colima|multipass|vagrant|
 # --- input / output ---------------------------------------------------------
 
 # Read the hook JSON on stdin, print the working directory on the first line
-# and the command on every line after it.
+# and the command on every line after it. Non-zero when the input is anything
+# but one object whose command, if it has one, is a string: the caller asks
+# then, because a payload the hook cannot read is one it has not checked.
 #
 # One jq call for both — stdin can only be consumed once, and forking jq twice
 # on every Bash tool call to read two fields is not worth it. The cwd goes
 # first because the command is the field that can span lines; a caller that
 # gets no newline back got no command and should stop.
+#
+# -s, because without it jq prints the first value and only then trips over
+# whatever follows it, and an empty stdin is no error at all.
 guard_input() {
-  "$GUARD_JQ" -r '(.cwd // "") + "\n" + (.tool_input.command // "")' 2>/dev/null
+  "$GUARD_JQ" -rs '
+    if length == 1 and (.[0] | type) == "object" then .[0]
+    else error("expected one JSON object") end
+    | (.cwd // "") as $cwd
+    | .tool_input.command as $cmd
+    | if ($cwd | type) == "string" and ($cmd == null or ($cmd | type) == "string")
+      then $cwd + "\n" + ($cmd // "")
+      else error("cwd or command is not a string") end' 2>/dev/null
 }
 
-# Emit permissionDecision "ask" with <reason> and exit.
+# Emit permissionDecision "ask" with <reason> and exit. No output, should jq
+# fail, is not a pass: env-guard.sh asks whenever its child ends without one.
 guard_ask() {
   "$GUARD_JQ" -cn --arg reason "$1" '{
     hookSpecificOutput: {
@@ -86,7 +102,7 @@ guard_ask() {
 # else in the same project still asks: a rule for bench-db.internal does
 # nothing for a mistyped prod-db.internal.
 #
-# The file lives in $HOME and nowhere else on purpose. A guard an agent can
+# The file lives in $HOME/.claude and nowhere else on purpose. A guard an agent can
 # switch off is not a guard, and an agent edits files inside the project all
 # day — an allowlist checked into the repo (or written to it mid-session)
 # would be self-approval with extra steps. It is read as data, never sourced,
@@ -94,7 +110,8 @@ guard_ask() {
 #
 # Read only when a prompt is about to fire, so the common path never touches
 # the disk for it.
-GUARD_ALLOW_FILE="${GUARD_ALLOW_FILE:-$HOME/.claude/guard-allow.conf}"
+GUARD_ALLOW_FILE="${HOME:-/nonexistent}/.claude/guard-allow.conf"
+GUARD_ALLOW_STEM='guard-allow'
 
 # guard_allowed <binary> <action> <target> — 0 when a rule covers this
 # invocation in the current working directory ($GUARD_CWD).
@@ -159,6 +176,168 @@ guard_segments() {
   local s="$1"
   case "$s" in *'#guard-'*) s=$(printf '%s\n' "$s" | sed '/^#guard-src:/!s/#guard-/#guard_/g') ;; esac
   printf '%s\n' "$s" | tr $';|&(){}`\n' $'\n\n\n\n\n\n\n\n'
+}
+
+# guard_normalize <text> — <text> as one simple command per line sees it, into
+# $GUARD_NORMAL: backslash-newline joined, comments gone, and the redirections
+# spelled with an `&` or a second `|` rewritten so that every `&` and `|` left
+# separates something.
+#
+# Everything downstream splits on newline, `;`, `&` and `|` without looking at
+# quotes. A continued line therefore used to arrive as two halves, neither of
+# them an invocation of anything, `git push --force origin main 2>&1` as a push
+# to a branch called `2>`, and a trailing `# try --dry-run first` as a flag.
+#
+# Comments and joins need to know what is quoted, hence the context stack.
+# Heredoc bodies are copied verbatim: joining a line of one with its terminator
+# would turn the rest of the command into body. `2>&1` and a plain `${NAME}`
+# mean nothing else inside quotes either, and a quoted string is often the
+# script of a `sh -c`, so those are rewritten everywhere.
+#
+# Text the stack does not balance on (a script cut off at 64 KB, another
+# language's quoting) goes through a second time without quote tracking, where
+# comments stay: dropping text the scan has misread could drop a command.
+GUARD_NORMAL=''
+guard_normalize() {
+  GUARD_NORMAL="$1"
+  case "$1" in
+    *'\
+'*|*'#'*|*'>&'*|*'<&'*|*'&>'*|*'|&'*|*'>|'*|*'${'*) ;;
+    *) return 0 ;;
+  esac
+  GUARD_NORMAL=$(printf '%s\n' "$1" | LC_ALL=C awk "$GUARD_NORMALIZE_AWK") \
+    || GUARD_NORMAL=$(printf '%s\n' "$1" | LC_ALL=C awk -v plain=1 "$GUARD_NORMALIZE_AWK") \
+    || GUARD_NORMAL="$1"
+}
+
+# Contexts on the stack: N command line, P $( or (, B backtick, E ${ }, D and S
+# double and single quotes, X $'…', A $((…)).
+GUARD_NORMALIZE_AWK='
+  { text = text $0 "\n" }
+
+  function out(c) { chunk = chunk c; last = c; if (++fill >= 512) { O[++no] = chunk; chunk = ""; fill = 0 } }
+  function push(x) { st[++sp] = x }
+  function pop() { if (sp > 1) sp-- }
+  function word_start() { return last == "" || index(" \t\n;&|()", last) }
+
+  # The delimiter of the heredoc opened at C[i]; the same shapes the body
+  # walkers of guard-lib.sh accept, so both see the same body.
+  function heredoc(i,   dash, d, q) {
+    if (C[i] == "-") { dash = 1; i++ }
+    while (C[i] == " " || C[i] == "\t") i++
+    q = C[i]
+    if (q == "\"" || q == "\047") {
+      for (i++; i <= n && C[i] != q && C[i] != "\n"; i++) d = d C[i]
+    } else {
+      if (q == "\\") i++
+      if (C[i] !~ /[A-Za-z_]/) return
+      for (; i <= n && C[i] ~ /[A-Za-z0-9_]/; i++) d = d C[i]
+    }
+    if (d != "") { np++; delim[np] = d; dashed[np] = dash }
+  }
+
+  # Copies the pending bodies that start at C[i]; returns the index after them.
+  function bodies(i,   k, line, t) {
+    for (k = 1; k <= np; k++) {
+      while (i <= n) {
+        line = ""
+        for (; i <= n && C[i] != "\n"; i++) { line = line C[i]; out(C[i]) }
+        out("\n"); i++
+        t = line
+        if (dashed[k]) sub(/^\t+/, "", t)
+        if (t == delim[k]) break
+      }
+    }
+    np = 0
+    return i
+  }
+
+  # Length of a redirection onto another descriptor (`2>&1`, `>&-`) at C[i].
+  function dup(i,   j) {
+    j = i
+    while (C[j] ~ /^[0-9]$/) j++
+    if (j > i && !word_start()) return 0
+    if (C[j] != ">" && C[j] != "<") return 0
+    if (C[j + 1] != "&" || C[j + 2] !~ /^[0-9-]$/) return 0
+    j += 2
+    while (C[j] ~ /^[0-9-]$/) j++
+    return (C[j] ~ /^[A-Za-z_\/.]$/) ? 0 : j - i
+  }
+
+  END {
+    n = split(text, C, "")
+    push(plain ? "S" : "N")
+    for (i = 1; i <= n; i++) {
+      c = C[i]; d = C[i + 1]; x = st[sp]
+      cmd = (x == "N" || x == "P" || x == "B")
+
+      if (x == "A") {
+        if (c == "(") depth++
+        if (c == ")" && --depth == 0) pop()
+        out(c); continue
+      }
+      if (c == "\\") {
+        if (d == "\n" && x != "X" && !(plain && index(text, "<<"))) { i++; continue }
+        out(c); if (x != "S" && i < n) { out(d); i++ }
+        continue
+      }
+      if (x == "X") { if (c == "\047") pop(); out(c); continue }
+
+      if (c ~ /[0-9<>]/ && (len = dup(i))) { out(" "); i += len - 1; continue }
+      if (c == "&" && d == ">") continue
+      if (c == ">" && (d == "&" || d == "|") && C[i + 2] != ">") { out(c); i++; continue }
+      if (c == "|" && d == "&") { out(c); i++; continue }
+      if (c == "$" && d == "{" && C[i + 2] ~ /[A-Za-z_]/) {
+        for (j = i + 2; C[j] ~ /^[A-Za-z0-9_]$/; j++) ;
+        if (C[j] == "}" && C[j + 1] !~ /^[A-Za-z0-9_]$/) {
+          out("$"); for (i += 2; i < j; i++) out(C[i])
+          continue
+        }
+      }
+
+      if (x == "S") { if (c == "\047" && !plain) pop(); out(c); continue }
+      if (c == "\"") { if (x == "D") pop(); else push("D"); out(c); continue }
+      if (c == "`")  { if (x == "B") pop(); else push("B"); out(c); continue }
+      if (c == "$" && d == "{") { push("E"); out(c); out(d); i++; continue }
+      if (c == "$" && d == "(") {
+        out(c); out(d); i++
+        if (C[i + 1] == "(") { push("A"); depth = 1 } else push("P")
+        continue
+      }
+      if (x == "E" && c == "}") { pop(); out(c); continue }
+      if (x == "D") { out(c); continue }
+      if (c == "$" && d == "\047") { push("X"); out(c); out(d); i++; continue }
+      if (c == "\047") { push("S"); out(c); continue }
+      if (!cmd) { out(c); continue }
+
+      if (c == "(") { push("P"); out(c); continue }
+      if (c == ")") { if (x == "P") pop(); out(c); continue }
+      if (c == "#" && word_start()) {
+        # A provenance marker from guard_heredoc_bodies.
+        if (last != "\n" && last != "" || substr(text, i, 11) != "#guard-src:")
+          while (i < n && C[i + 1] != "\n") i++
+        else
+          for (; i <= n && C[i] != "\n"; i++) out(C[i])
+        if (C[i] == "\n") i--
+        continue
+      }
+      if (c == "<" && d == "<") {
+        out(c); out(d); i++
+        if (C[i + 1] == "<") { out("<"); i++ } else heredoc(i + 1)
+        continue
+      }
+      out(c)
+      if (c == "\n" && np) i = bodies(i + 1) - 1
+    }
+    if (sp > 1 && !plain) exit 1
+    for (i = 1; i <= no; i++) printf "%s", O[i]
+    printf "%s", chunk
+  }'
+
+# guard_text_segments <text> — the segments of a piece of shell script.
+guard_text_segments() {
+  guard_normalize "$1"
+  guard_segments "$(guard_strip_heredocs "$GUARD_NORMAL")"
 }
 
 # guard_strip_heredocs <command> — the command with every heredoc *body*
@@ -498,7 +677,7 @@ EOF
 # entirely — completely silent. Classified like a script file, so the prompt
 # names the real target rather than throwing up its hands at an opaque body.
 guard_heredoc_script_bodies() {
-  guard_segments "$(guard_strip_heredocs "$(guard_heredoc_bodies "$1" shell)")"
+  guard_text_segments "$(guard_heredoc_bodies "$1" shell)"
 }
 
 # guard_heredoc_expansions <command> — the command substitutions the shell would
@@ -798,7 +977,7 @@ guard_script_bodies() {
     # one (`# then \`argocd app sync\``) asked as though it had run it. Dropped
     # before the heredoc strip, too, so a commented-out `cat <<EOF` cannot open
     # a heredoc that swallows the real lines after it.
-    guard_segments "$(guard_strip_heredocs "$(head -c 65536 "$file" 2>/dev/null | sed '/^[[:space:]]*#/d')")"
+    guard_text_segments "$(head -c 65536 "$file" 2>/dev/null | sed '/^[[:space:]]*#/d')"
   done <<EOF
 $1
 EOF
@@ -924,7 +1103,7 @@ EOF
           n=$((n + 1))
           [ $n -gt 4 ] && break
           printf '#guard-src:script %s written by %s in this command\n' "${wrote##*/}" "$consumer"
-          guard_segments "$(guard_strip_heredocs "$derived")"
+          guard_text_segments "$derived"
         elif [ "$consumer" != cat ] && [ -z "$opaque" ]; then
           opaque="$consumer $wrote"
         fi
@@ -953,7 +1132,7 @@ EOF
         delim=''
         if [ "$emit" = 1 ]; then
           printf '#guard-src:script %s written in this command\n' "${wrote##*/}"
-          guard_segments "$body"
+          guard_text_segments "$body"
         fi
         emit=0; body=''
         continue
@@ -1030,7 +1209,7 @@ guard_shell_pipes() {
     case "$phead" in
       cat|echo|printf)
         printf '#guard-src:pipe into %s\n' "$shead"
-        guard_segments "$(guard_strip_heredocs "$(guard_pipe_text "$prod" "$phead")")" ;;
+        guard_text_segments "$(guard_pipe_text "$prod" "$phead")" ;;
       *) printf '#guard-opaque-pipe %s %s\n' "$phead" "$shead" ;;
     esac
   done <<EOF
@@ -1189,7 +1368,7 @@ guard_cd() {
 guard_derived_text() {
   local seg="$1" tool="$2" dir="$3" i=0 n t f prog='' progset=0 files=0 valopts spec='' sub=''
   local q qn=0
-  local -a quoted
+  local -a quoted=()
   [ -n "$dir" ] || return 1
   while IFS= read -r q; do
     if [ $qn -eq 0 ]; then seg="$q"; else quoted[$qn]="$q"; fi
@@ -1390,7 +1569,7 @@ guard_copy_source() {
 # it is removed when the session ends, so no snapshot defining the alias means
 # no session has it. Unknown — no snapshot at all, not Claude Code — is no.
 guard_cp_alias_free() {
-  local d="${GUARD_SNAPSHOT_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots}" f any=0
+  local d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots" f any=0
   [ -n "${CLAUDECODE:-}" ] || return 1
   # Globbing is off for the whole guard (set -f above); this one is a path.
   set +f
@@ -1536,7 +1715,7 @@ guard_cp_overwrites() {
 guard_cp_record() {
   local seg="$1" dir="$2" targets="$3" segs="$4" raw="$5"
   local i=0 n t noalias=0 last='' flags c endopts=0 d dk nops s sp tk key keys dirmode=0
-  local -a ops
+  local -a ops=()
   guard_tokenize "$seg"
   n=${#GUARD_TOKENS[@]}
   while [ $i -lt $n ]; do
@@ -1615,7 +1794,7 @@ $dk/${s##*/}" ;; *) keys="$dk" ;; esac
         *"|$tk|"*)
           if guard_is_text "$sp"; then
             printf '#guard-src:script %s copied from %s in this command\n' "${tk##*/}" "$s"
-            guard_segments "$(guard_strip_heredocs "$(head -c 65536 "$sp" 2>/dev/null | sed '/^[[:space:]]*#/d')")"
+            guard_text_segments "$(head -c 65536 "$sp" 2>/dev/null | sed '/^[[:space:]]*#/d')"
           fi ;;
       esac
       [ ${#GUARD_CP_KEY[@]} -lt 8 ] || continue
@@ -1696,7 +1875,7 @@ guard_make_recipes() {
       n=$((n + 1))
       [ $n -gt 4 ] && break 2
       printf '#guard-src:make target %s\n' "$target"
-      guard_segments "$(guard_make_recipe_of "$file" "$target")"
+      guard_text_segments "$(guard_make_recipe_of "$file" "$target")"
     done
   done <<EOF
 $1
@@ -1785,13 +1964,29 @@ guard_invocation() {
   [ $i -lt $n ] || return 1
   t="${GUARD_TOKENS[$i]}"
   [ "${t##*/}" = "$bin" ] || return 1
-  GUARD_ARGS=()
-  i=$((i + 1))
-  while [ $i -lt $n ]; do
-    GUARD_ARGS[${#GUARD_ARGS[@]}]="${GUARD_TOKENS[$i]}"
-    i=$((i + 1))
-  done
+  guard_set_args $((i + 1))
   return 0
+}
+
+# guard_set_args <index> — GUARD_ARGS[] = the tokens from <index> on that the
+# tool itself gets to see: a redirection is the shell's, and `> push.log` read
+# as an operand made the log file the branch being pushed. A lone `#` starts a
+# comment inside a quoted `sh -c` script, which guard_normalize leaves alone.
+guard_set_args() {
+  local i="$1" n=${#GUARD_TOKENS[@]} t
+  GUARD_ARGS=()
+  while [ $i -lt $n ]; do
+    t="${GUARD_TOKENS[$i]}"
+    i=$((i + 1))
+    case "$t" in
+      '#') break ;;
+      *[\<\>]*)
+        if [[ "$t" =~ ^[0-9]*(\<|\<\<|\<\<-|\<\<\<|\<\>|\>|\>\>)$ ]]; then i=$((i + 1)); continue; fi
+        [[ "$t" =~ ^[0-9]*[\<\>] ]] && continue
+        t="${t%%[<>]*}" ;;
+    esac
+    GUARD_ARGS[${#GUARD_ARGS[@]}]="$t"
+  done
 }
 
 # guard_subcommand <vocab-alternation> <value-flag-alternation>
@@ -2097,12 +2292,7 @@ guard_embedded_invocation() {
     t="${GUARD_TOKENS[$i]##*/}"
     if [ "${t##*=}" = "$bin" ]; then
       GUARD_HEAD="$head"
-      GUARD_ARGS=()
-      i=$((i + 1))
-      while [ $i -lt $n ]; do
-        GUARD_ARGS[${#GUARD_ARGS[@]}]="${GUARD_TOKENS[$i]}"
-        i=$((i + 1))
-      done
+      guard_set_args $((i + 1))
       return 0
     fi
     i=$((i + 1))
@@ -2203,14 +2393,80 @@ guard_is_remote_wrapper() {
   return 0
 }
 
-# guard_flag_value <flag-alternation> — value of a flag given on the
-# current segment (`-R owner/repo`, `--hostname=example.com`), or nothing.
+# guard_flag_values <flag-alternation> — every value the invocation gives any of
+# these flags, into GUARD_VALUES[]: `--host x`, `--host=x`, `-h x`, and for a
+# one-letter flag the attached `-hx`. Read off GUARD_ARGS, so a flag that
+# belongs to a wrapper, or follows `--`, does not count.
+GUARD_VALUES=()
+guard_flag_values() {
+  local i=0 n=${#GUARD_ARGS[@]} t
+  GUARD_VALUES=()
+  while [ $i -lt $n ]; do
+    t="${GUARD_ARGS[$i]}"
+    i=$((i + 1))
+    case "$t" in
+      --) break ;;
+      --*=*) [[ "${t%%=*}" =~ ^($1)$ ]] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#*=}" ;;
+      -*)
+        if [[ "$t" =~ ^($1)$ ]]; then
+          [ $i -lt $n ] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${GUARD_ARGS[$i]}"
+          i=$((i + 1))
+        elif [[ "$t" != --* && "${t:0:2}" =~ ^($1)$ ]]; then
+          t="${t:2}"
+          GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#=}"
+        elif [[ "$t" == *=* && "${t%%=*}" =~ ^($1)$ ]]; then
+          GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#*=}"          # terraform's -chdir=x
+        fi ;;
+    esac
+  done
+}
+
+# guard_flag_value <flag-alternation> — the value that takes effect, or nothing.
+# The last one: every tool guarded here lets a repeated flag override itself,
+# and naming the first in a prompt is how the second gets approved.
 guard_flag_value() {
-  printf '%s' "$GUARD_SEG" \
-    | grep -oE -- "(^|[[:space:]])($1)[= ][^[:space:]]+" \
-    | head -n1 \
-    | sed -E "s/.*($1)[= ]//" \
-    | tr -d '"'"'"''
+  guard_flag_values "$1"
+  [ ${#GUARD_VALUES[@]} -gt 0 ] && printf '%s' "${GUARD_VALUES[$((${#GUARD_VALUES[@]} - 1))]}"
+}
+
+# guard_first_unsafe <safe-regex> — the first of GUARD_VALUES[] that does not
+# match, else the last of them. For a target flag given more than once: which
+# occurrence wins is the tool's business, one of them being remote is reason
+# enough to ask.
+guard_first_unsafe() {
+  local v
+  for v in ${GUARD_VALUES[@]+"${GUARD_VALUES[@]}"}; do
+    [[ "$v" =~ $1 ]] || break
+  done
+  printf '%s' "${v:-}"
+}
+
+# guard_target_assignments <segments> — every `NAME=value` in them that points a
+# guarded tool somewhere else, one per line. Anywhere in the command, because
+# `export PGHOST=…` three lines up aims a psql as much as a prefix does; which
+# of them reaches which invocation is not worth guessing at. Text a command
+# only prints or searches is left out.
+GUARD_PRINTERS='echo|printf|grep|egrep|fgrep|rg|ag'
+guard_target_assignments() {
+  printf '%s\n' "$1" \
+    | grep -vE "^[[:space:]]*(#|($GUARD_PRINTERS)([[:space:]]|\$))" \
+    | grep -oE '(^|[^A-Za-z0-9_])(KUBECONFIG|HELM_KUBE[A-Z_]*|PGHOST|PGHOSTADDR|PGSERVICE|MYSQL_HOST|TF_WORKSPACE)=[^[:space:]]*' \
+    | sed -E 's/^[^A-Z]//' | tr -d "\"'\\\\"
+}
+
+# guard_assigned <name-regex> — the values assigned to matching variables in
+# this command, into GUARD_VALUES[]; non-zero when there are none.
+GUARD_ASSIGNED=''
+guard_assigned() {
+  local line
+  GUARD_VALUES=()
+  [ -n "$GUARD_ASSIGNED" ] || return 1
+  while IFS= read -r line; do
+    [[ "${line%%=*}" =~ ^($1)$ ]] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${line#*=}"
+  done <<EOF
+$GUARD_ASSIGNED
+EOF
+  [ ${#GUARD_VALUES[@]} -gt 0 ]
 }
 
 # guard_env_value <var-name> — value of `VAR=…` prefixed onto the current
