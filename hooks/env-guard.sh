@@ -51,17 +51,32 @@ guard_ask_plain() {
 # The classifier runs as a child that has to *say* it is done, because silence
 # is how Claude Code is told a command is fine: a shell that dies on an unset
 # variable or a syntax error in a profile is silent too.
+#
+# The limit is this script's own and stays well below the hook timeout in
+# hooks.json, so that running long ends in a question the user can answer
+# rather than in the block a timed-out hook becomes.
+GUARD_TIME_LIMIT=10
 if [ "${1:-}" != classify ]; then
-  guard_out=''
-  IFS= read -r -d '' guard_out \
-    < <("$BASH" -p "${BASH_SOURCE[0]}" classify 2>/dev/null)
+  guard_pid='' guard_out=''
+  SECONDS=0
+  {
+    IFS= read -r -t "$GUARD_TIME_LIMIT" guard_pid
+    IFS= read -r -d '' -t "$GUARD_TIME_LIMIT" guard_out
+  } < <("$BASH" -p "${BASH_SOURCE[0]}" classify 2>/dev/null)
   case "$guard_out" in
-    '{'*)   printf '%s' "$guard_out" ;;
+    '{'*)    printf '%s' "$guard_out" ;;
     'pass'*) ;;
-    *)      guard_ask_plain 'failed while classifying this command (an internal error)' ;;
+    *)
+      if [ "$SECONDS" -ge "$GUARD_TIME_LIMIT" ]; then
+        kill -9 "$guard_pid" 2>/dev/null
+        guard_ask_plain "gave up after $GUARD_TIME_LIMIT seconds (the command is too large to classify, or a tool it asks for the target did not answer)"
+      else
+        guard_ask_plain 'failed while classifying this command (an internal error)'
+      fi ;;
   esac
   exit 0
 fi
+printf '%s\n' "$$"
 
 guard_pass() { printf 'pass\n'; exit 0; }
 
@@ -338,6 +353,7 @@ for guard_profile in "${GUARD_PROFILES[@]}"; do
   # production apply -f b.yml` gets the production apply approved on the
   # strength of the local one.
   GUARD_SRC=''
+  GUARD_SQL_REST=''
   while IFS= read -r guard_seg; do
     [ -n "$guard_seg" ] || continue
     # Provenance marker from one of the expanders: everything after it came out

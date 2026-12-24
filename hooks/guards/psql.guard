@@ -16,9 +16,11 @@ GUARD_STYLE='sql'
 GUARD_HELP_TOKENS='--help|-\?'
 GUARD_REASON_TAIL='psql has no local-safe target beyond localhost/socket; explicit user confirmation required.'
 
-guard_classify_extra() {
-  guard_sql_classify '-f|--file' '-c|--command'
-}
+# From psql's long_options[] and optstring (src/bin/psql/startup.c).
+GUARD_SQL_SHORT='hhpocqffddF.L.o.P.R.T.U.v.'
+GUARD_SQL_LONG='host:h:2 port:o:2 command:q:2 file:f:3 dbname:d:1 field-separator:.:7 log-file:.:2 output:.:1 pset:.:2 record-separator:.:8 table-attr:.:2 username:.:1 set:.:2 variable:.:2'
+
+guard_classify_extra() { guard_sql_classify; }
 
 # Read per segment for the same reason mysql.guard is.
 guard_resolve_target() {
@@ -40,7 +42,7 @@ guard_resolve_target() {
     printf 'conninfo host %s' "$m"; return 0
   fi
 
-  host=$(printf '%s' "$seg" | grep -oE -- '(-h|--host)[= ][^[:space:]]+' | head -n1 | sed -E 's/^(-h|--host)[= ]//' | tr -d '"'"'"'')
+  host="${GUARD_SQL_HOSTS[0]:-}"
   [ -n "$host" ] || host=$(guard_env_value 'PGHOST')
   [ -n "$host" ] || host="${PGHOST:-}"
 
@@ -54,7 +56,7 @@ guard_resolve_target() {
     fi
   fi
 
-  port=$(printf '%s' "$seg" | grep -oE -- '(-p|--port)[= ][^[:space:]]+' | head -n1 | sed -E 's/^(-p|--port)[= ]//' | tr -d '"'"'"'')
+  port="$GUARD_SQL_PORT"
   [ -n "$port" ] || port=$(guard_env_value 'PGPORT')
 
   if [ -n "$port" ]; then

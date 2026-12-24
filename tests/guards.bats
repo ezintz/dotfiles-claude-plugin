@@ -44,15 +44,13 @@ run_hook() {
       '{cwd:$cwd, tool_input:{command:$c}}')"
 }
 
-# timed_hook <command> — run_hook under a wall-clock limit, for the cases where
-# the failure being guarded against is the hook not returning at all.
+# timed_hook <command> — run_hook for the cases where the failure being guarded
+# against is the hook not returning, or giving up at its own time limit.
 timed_hook() {
-  run --separate-stderr env PATH="${BATS_TEST_DIRNAME}/stubs:$PATH" \
-    GUARD_ALLOW_FILE="$GUARD_ALLOW_FILE" \
-    timeout 10 "$HOOK" <<<"$(jq -cn --arg c "$1" --arg cwd "$TEST_CWD" \
-      '{cwd:$cwd, tool_input:{command:$c}}')"
-  if [ "$status" -eq 124 ]; then
-    echo "the hook timed out on a $(printf '%s' "$1" | wc -c)-byte command"
+  local start=$SECONDS
+  run_hook "$1"
+  if [ $((SECONDS - start)) -ge 10 ] || printf '%s' "$output" | grep -q 'gave up after'; then
+    echo "the hook took $((SECONDS - start))s on a $(printf '%s' "$1" | wc -c)-byte command"
     return 1
   fi
 }
@@ -651,6 +649,17 @@ broken_hook() {
   [ -z "$output" ]
 }
 
+@test "failure: running past the time limit asks, before Claude Code gives up" {
+  local start=$SECONDS
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\nexec sleep 20\n' > "$BATS_TEST_TMPDIR/bin/kubectl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/kubectl"
+  RAW_PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    assert_raw_ask '{"cwd":"/tmp","tool_input":{"command":"kubectl delete pod x"}}'
+  printf '%s' "$output" | grep -q 'gave up after'
+  [ $((SECONDS - start)) -lt 15 ]
+}
+
 # hook_as_registered <stdin> — the exact command line hooks.json gives Claude
 # Code, so a typo in it is caught here and not by a blocked session.
 hook_as_registered() {
@@ -1120,7 +1129,6 @@ hook_as_registered() {
   # bracket-class substitution to a 9 KB word, and an id list is one word.
   # The failure mode is the worst kind — not a wrong answer, a Bash tool call
   # that never returns — so this is timed rather than merely asserted.
-  command -v timeout >/dev/null 2>&1 || skip "needs coreutils timeout"
   local ids
   ids=$(seq 0 1999 | tr '\n' ',' | sed 's/,$//')
   # The read-only one matters most: with nothing to find, every token gets
@@ -1130,6 +1138,29 @@ hook_as_registered() {
   [ -z "$output" ] || { echo "expected pass-through, hook asked: $output"; return 1; }
   timed_hook "mysql -h prod-db.internal -e \"select a from t where id in ($ids); drop table t\""
   printf '%s' "$output" | grep -q '"permissionDecision":"ask"'
+}
+
+@test "mysql: two hundred invocations in one command are all read in time" {
+  # Each one used to cost some thirty forks, which put this at 14 of the 15
+  # seconds the hook has and 500 of them far past it — and past it, the
+  # command ran.
+  local i cmd=''
+  for ((i = 0; i < 200; i++)); do
+    cmd="$cmd
+mysql -h localhost -e \"select $i\""
+  done
+  timed_hook "$cmd"
+  [ -z "$output" ] || { echo "expected pass-through, hook asked: $output"; return 1; }
+  timed_hook "$cmd
+mysql -h prod-db.internal -e \"drop table t\""
+  printf '%s' "$output" | grep -q 'prod-db.internal'
+}
+
+@test "mysql: invocations that differ only behind a ; are each read" {
+  # Both are cut to the same segment, and the second was looked up at the
+  # position of the first.
+  assert_ask 'mysql -h prod-db.internal -e "select 1; select 2"; mysql -h prod-db.internal -e "select 1; drop table t"'
+  assert_pass 'mysql -h prod-db.internal -e "select 1; select 2"; mysql -h prod-db.internal -e "select 1; select 3"'
 }
 
 @test "psql: a mutation in a later segment is attributed to that segment" {
@@ -1840,7 +1871,9 @@ subprocess.run(['kubectl','get','pods','-n','ns$i'])"
   assert_pass '/usr/bin/python3 -c "print(1)"'
   # head -c on a Mach-O image produced garbage segments and a `tr: Illegal byte
   # sequence` on stderr, which is the visible half of the bug.
-  run_hook '/usr/bin/python3 -c "print(1)"'
+  # Asked of the classifier itself: the hook proper discards its stderr.
+  run --separate-stderr "$HOOK" classify \
+    <<<'{"cwd":"/tmp","tool_input":{"command":"/usr/bin/python3 -c \"print(1)\""}}'
   [ -z "$stderr" ] || { echo "hook wrote to stderr: $stderr"; return 1; }
 }
 

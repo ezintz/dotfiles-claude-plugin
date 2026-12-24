@@ -24,38 +24,36 @@ GUARD_STYLE='sql'
 GUARD_HELP_TOKENS='--help|-\?'
 GUARD_REASON_TAIL='mysql has no local-safe target beyond localhost/socket; explicit user confirmation required.'
 
-guard_classify_extra() {
-  guard_sql_classify '' '-e|--execute'
-}
+# From mysql's my_long_options[]. --init-command runs SQL as well, and
+# --dns-srv-name names the server as --host does.
+GUARD_SQL_SHORT='hhPoSseqD.u.pP#P'
+GUARD_SQL_LONG='host:h:2 port:o:3 socket:s:2 execute:q:1 init-command:q:3 init-command-add:q:14 dns-srv-name:h:2 login-path:x:3 defaults-file:x:10 defaults-extra-file:x:10 defaults-group-suffix:x:10 database:.:2 user:.:1 protocol:.:4 delimiter:.:4 default-character-set:.:9 bind-address:.:2 character-sets-dir:.:2 tee:.:2 prompt:.:4 histignore:.:2 network-namespace:.:2'
+
+guard_classify_extra() { guard_sql_classify; }
 
 # Read per segment, like every other guard here: two invocations on one
 # command line can target two different servers, and naming the first one in
 # the prompt is how the second gets approved.
 guard_resolve_target() {
-  local seg="$GUARD_SEG" host port sock
+  local host port
 
   if guard_is_remote_wrapper; then
     printf '(remote via %s)' "$GUARD_HEAD"; return 0
   fi
-  if printf '%s' "$seg" | grep -qE -- '--login-path[= ]'; then
-    # A stored credential profile (mysql_config_editor) — the host it points
-    # at is not visible on the command line.
-    printf '(login-path credentials; target not locally resolvable)'; return 0
+  if [ -n "$GUARD_SQL_CREDS" ]; then
+    # A stored login path or an option file: the host it points at is not
+    # visible on the command line.
+    printf '(login-path or defaults-file "%s"; target not locally resolvable)' "$GUARD_SQL_CREDS"
+    return 0
   fi
-  if printf '%s' "$seg" | grep -qE -- '--defaults-file[= ]|--defaults-extra-file[= ]'; then
-    printf '(custom defaults-file; target not locally resolvable)'; return 0
+  if [ -n "$GUARD_SQL_SOCKET" ]; then
+    printf 'socket %s' "$GUARD_SQL_SOCKET"; return 0
   fi
-
-  sock=$(printf '%s' "$seg" | grep -oE -- '(-S|--socket)[= ][^[:space:]]+' | head -n1 | sed -E 's/^(-S|--socket)[= ]//' | tr -d '"'"'"'')
-  if [ -n "$sock" ]; then
-    printf 'socket %s' "$sock"; return 0
-  fi
-
-  host=$(printf '%s' "$seg" | grep -oE -- '(-h|--host)[= ][^[:space:]]+' | head -n1 | sed -E 's/^(-h|--host)[= ]//' | tr -d '"'"'"'')
+  host="${GUARD_SQL_HOSTS[0]:-}"
   [ -n "$host" ] || host=$(guard_env_value 'MYSQL_HOST')
   [ -n "$host" ] || host="${MYSQL_HOST:-}"
 
-  port=$(printf '%s' "$seg" | grep -oE -- '(-P|--port)[= ][^[:space:]]+' | head -n1 | sed -E 's/^(-P|--port)[= ]//' | tr -d '"'"'"'')
+  port="$GUARD_SQL_PORT"
 
   if [ -n "$port" ]; then
     printf 'host %s port %s' "${host:-localhost}" "$port"
