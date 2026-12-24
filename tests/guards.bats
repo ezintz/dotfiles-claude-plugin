@@ -2225,3 +2225,47 @@ python3 -c 'print((1 + 2)/(3 + 4))'"
     <<<'{"cwd":"/tmp","tool_input":{"command":"ls -la ~/github-projects && cat kubectl-helper.md"}}'
   [ -z "$output" ]
 }
+
+# =============================================================================
+# tmux — the default server holds the user's shells and Claude's own session
+# =============================================================================
+
+@test "tmux: kill-server on the live server asks, even with TMUX_TMPDIR set" {
+  # Inside tmux the client takes its socket from $TMUX, so this ends the
+  # user's real server, not a sandbox one.
+  TMUX=/tmp/tmux-501/default,1234,0 assert_reason \
+    'TMUX_TMPDIR="$SB/sock" tmux kill-server 2>/dev/null; true' 'runs in'
+}
+
+@test "tmux: kill-session and unique prefixes of kill-server ask" {
+  assert_ask 'tmux kill-session -t wonka'
+  assert_ask 'tmux kill-ser'
+  assert_ask 'tmux kill-ses -a'
+  assert_ask 'tmux -2 kill-server'
+  assert_ask 'tmux -uv kill-server'
+  assert_ask 'sleep 1 && command tmux kill-server'
+  assert_ask 'tmux ls \; kill-server'
+  assert_ask 'tmux new-session -d "tmux kill-server"'
+}
+
+@test "tmux: naming the live server with -L or -S does not make it a scratch one" {
+  assert_ask 'tmux -L default kill-server'
+  TMUX=/tmp/tmux-501/work,1234,0 assert_ask 'tmux -L work kill-server'
+  TMUX=/tmp/tmux-501/work,1234,0 assert_ask 'tmux -S /tmp/tmux-501/work kill-server'
+}
+
+@test "tmux: a server named with -L or -S passes" {
+  assert_pass 'tmux -Lkx -f tmux/tmux.conf new -d "cat -v"; tmux -Lkx kill-server'
+  assert_pass 'tmux -L zt kill-server'
+  assert_pass 'tmux -uL zt kill-server'
+  assert_pass 'tmux -S "$SB/sock" kill-session -t 0'
+}
+
+@test "tmux: reading and creating sessions passes" {
+  assert_pass 'tmux ls -F "#{session_name}"'
+  assert_pass 'tmux list-panes -a -F "#{pane_id}" && tmux capture-pane -p -t %3'
+  assert_pass 'tmux new-session -d -s kill-server'
+  assert_pass 'tmux kill-pane -t %4'
+  assert_pass 'tmux resize-pane -L 5'
+  assert_pass 'grep -rn "tmux kill-server" docs/'
+}

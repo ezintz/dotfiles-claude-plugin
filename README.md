@@ -21,7 +21,9 @@ those same targets, runs under your normal permission mode.
 
 It covers `kubectl`, `helm`, `terraform`/`tofu`, `openstack`, `argocd`, `git`,
 `gh`, `glab`, `mysql` and `psql`, and the wrappers `ansible`, `helmfile`,
-`terragrunt` and `skaffold`. It reads through `sh -c`, `eval`, heredocs piped
+`terragrunt` and `skaffold`. It also asks before `tmux kill-server` or
+`kill-session` on the server your own terminals run in, unless `-L` or `-S`
+names another one. It reads through `sh -c`, `eval`, heredocs piped
 into a shell or `ssh`, scripts the command runs, and `make` recipes. Routine
 collaboration — opening and commenting on PRs, pushing your own branch — never
 prompts: a guard that asks all the time gets approved without reading.
