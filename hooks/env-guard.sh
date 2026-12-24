@@ -218,6 +218,16 @@ case "$GUARD_ALL_SEGMENTS" in
     guard_ask "\`${GUARD_OPAQUE%% *}\` writes \`${GUARD_OPAQUE##* }\`, which this same command then runs: the script's contents cannot be read before it executes. Explicit user confirmation required." ;;
 esac
 
+# The allowlist is the guard's off switch, so nothing that names it runs
+# unasked, reading it included: telling `cat` from `tee` and `sed -i` apart is
+# not worth being wrong about. The extension is left off and case ignored,
+# since `guard-allow.c*` and, on macOS, `Guard-Allow.conf` reach the same file.
+shopt -s nocasematch
+if [[ "$GUARD_RAW_CMD$GUARD_ALL_SEGMENTS" == *"$GUARD_ALLOW_STEM"* ]]; then
+  guard_ask "This command names ${GUARD_ALLOW_FILE##*/}, the list of what env-guard lets through without asking. Explicit user confirmation required."
+fi
+shopt -u nocasematch
+
 # guard-lib turns globbing off (untrusted word-splitting); turn it back on just
 # long enough to enumerate the profiles.
 set +f

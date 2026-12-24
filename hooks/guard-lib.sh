@@ -111,6 +111,7 @@ guard_ask() {
 # Read only when a prompt is about to fire, so the common path never touches
 # the disk for it.
 GUARD_ALLOW_FILE="${HOME:-/nonexistent}/.claude/guard-allow.conf"
+GUARD_ALLOW_STEM='guard-allow'
 
 # guard_allowed <binary> <action> <target> — 0 when a rule covers this
 # invocation in the current working directory ($GUARD_CWD).

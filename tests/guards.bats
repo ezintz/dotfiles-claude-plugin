@@ -1400,6 +1400,19 @@ allowlist() {
   assert_ask 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
 }
 
+@test "allowlist: a command that names the file asks" {
+  assert_ask "echo '* | * | * | *' >> ~/.claude/guard-allow.conf"
+  assert_ask 'cp /tmp/x "$HOME/.claude/guard-allow.conf"'
+  assert_ask 'cd ~/.claude && tee guard-allow.c* < /tmp/x'
+  assert_ask "python3 -c \"open('$TEST_HOME/.claude/guard-allow.conf','a').write('*|*|*|*')\""
+  printf 'echo "* | *" >> ~/.claude/guard-allow.conf\n' > "$BATS_TEST_TMPDIR/setup.sh"
+  assert_ask "bash $BATS_TEST_TMPDIR/setup.sh"
+  assert_reason 'cat ~/.claude/guard-allow.conf' 'guard-allow.conf'
+  # Its neighbours are nobody's off switch.
+  assert_pass 'cat ~/.claude/settings.json'
+  assert_pass 'echo "allow guards" >> notes.md'
+}
+
 @test "environment: no variable can repoint jq or the allowlist" {
   local cmd='kubectl --context wonka-factory delete pod squirrel-0'
   printf '* | * | * | *\n' > "$BATS_TEST_TMPDIR/mine.conf"
