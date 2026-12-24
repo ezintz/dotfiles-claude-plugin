@@ -1118,6 +1118,21 @@ kubectl --context orbstack delete pod x'
   assert_reason 'glab repo delete noodleshop/scratch' 'noodleshop/scratch'
 }
 
+@test "gh/glab api: the HTTP method decides" {
+  assert_ask 'glab api -X DELETE projects/1/repository/branches/main'
+  assert_ask 'glab api --method PUT projects/1 -f visibility=public'
+  assert_ask 'glab api -XPATCH projects/1'
+  assert_ask 'glab api projects/1/issues -f title=x'
+  assert_ask 'glab api projects/1/issues -ftitle=x'
+  assert_ask 'gh api repos/noodleshop/pancake/issues -f title=x'
+  assert_reason 'glab api -XDELETE projects/42/hooks/1' 'projects/42'
+  assert_reason 'gh api -XDELETE repos/noodleshop/pancake' 'noodleshop/pancake'
+  assert_pass 'glab api projects/1/merge_requests'
+  assert_pass 'glab api -X GET projects/1 -f per_page=100'
+  assert_pass 'gh api -X GET search/issues -f q=x'
+  assert_pass 'gh api graphql -f query=x'
+}
+
 # =============================================================================
 # ansible — the playbook is invisible, the inventory is not
 # =============================================================================
@@ -1413,6 +1428,44 @@ SQL"
 @test "psql: an unresolved PGSERVICE still asks" {
   assert_ask 'PGSERVICE=prod psql -c "DROP TABLE users"'
   assert_reason 'PGSERVICE=prod psql -c "DROP TABLE users"' 'service prod'
+}
+
+@test "mariadb: the same client under its other name" {
+  assert_ask 'mariadb -h prod-db.internal -e "drop table t"'
+  assert_ask 'gunzip -c dump.gz | mariadb -h prod-db.internal'
+  assert_pass 'mariadb -h prod-db.internal -e "select 1"'
+  assert_pass 'mariadb -h localhost -e "drop table t"'
+}
+
+@test "mysqladmin: destroying a database or stopping a server asks" {
+  assert_ask 'mysqladmin -h prod-db.internal drop app'
+  assert_ask 'mysqladmin -hprod-db.internal -uroot -f drop app'
+  assert_ask 'mysqladmin --host=prod-db.internal status shutdown'
+  assert_ask 'mysqladmin -h prod-db.internal shut'
+  assert_ask 'mysqladmin drop app'
+  assert_pass 'mysqladmin -h prod-db.internal status'
+  assert_pass 'mysqladmin -h prod-db.internal create app'
+  assert_pass 'mysqladmin -h localhost drop app'
+}
+
+@test "dropdb: asks unless the server is local" {
+  assert_ask 'dropdb -h prod-db.internal app'
+  assert_reason 'dropdb -h prod-db.internal app' 'host prod-db.internal'
+  assert_ask 'dropdb app'
+  assert_ask 'PGHOST=prod-db.internal dropdb --if-exists app'
+  assert_ask 'dropdb -h localhost --maintenance-db="$DATABASE_URL" app'
+  assert_pass 'dropdb -h localhost --if-exists app'
+  assert_pass 'dropdb --help'
+}
+
+@test "pg_restore: --clean into a remote database asks" {
+  assert_ask 'pg_restore --clean -h prod-db.internal -d app app.dump'
+  assert_ask 'pg_restore -c -h prod-db.internal -d app app.dump'
+  assert_ask 'pg_restore -Oc --if-exists -d "$DATABASE_URL" app.dump'
+  assert_pass 'pg_restore -h prod-db.internal -d app app.dump'
+  assert_pass 'pg_restore --clean app.dump'
+  assert_pass 'pg_restore -l app.dump'
+  assert_pass 'pg_restore --clean -h localhost -d app app.dump'
 }
 
 # `mysql db < migrate.sql` and `cat migrate.sql | mysql db` are the same

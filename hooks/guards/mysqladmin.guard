@@ -1,0 +1,33 @@
+# mysqladmin — force confirmation for the commands that destroy a database or
+# stop a server. Its verb is an ordinary operand, but the connection options
+# are the mysql client's, so the target is read the way mysql.guard reads it.
+
+. "$GUARD_DIR/guards/_sql.sh"
+
+GUARD_BINS='mysqladmin mariadb-admin'
+GUARD_STYLE='sql'
+GUARD_HELP_TOKENS='--help|-\?'
+GUARD_REASON_TAIL='Only a host shown to be this machine passes; explicit user confirmation required.'
+GUARD_DESTRUCTIVE='drop kill shutdown password old-password'
+
+GUARD_SQL_SHORT='hhPoSsu.pP#Pc.i.wP'
+GUARD_SQL_LONG='host:h:2 port:o:2 socket:s:2 login-path:x:3 defaults-file:x:10 defaults-extra-file:x:10 defaults-group-suffix:x:10 user:.:1 count:.:3 sleep:.:2 protocol:.:3 bind-address:.:2'
+
+# Several commands may be chained on one line (`mysqladmin status shutdown`),
+# and each may be shortened as long as it stays unambiguous (`shut`).
+guard_classify_extra() {
+  local w v
+  guard_sql_locate
+  guard_sql_parse || { GUARD_ACTION='command (which could not be read)'; return 0; }
+  for w in ${GUARD_SQL_OPERANDS[@]+"${GUARD_SQL_OPERANDS[@]}"}; do
+    [ ${#w} -ge 2 ] || continue
+    for v in $GUARD_DESTRUCTIVE; do
+      case "$v" in "$w"*) GUARD_ACTION="$v"; return 0 ;; esac
+    done
+  done
+  return 1
+}
+
+guard_resolve_target() { guard_sql_target 'MYSQL_HOST'; }
+
+GUARD_SAFE_TARGET="$GUARD_SQL_SAFE"

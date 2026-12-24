@@ -1,4 +1,4 @@
-# mysql — force confirmation for a state-mutating statement (DROP/DELETE/
+# mysql / mariadb — force confirmation for a state-mutating statement (DROP/DELETE/
 # UPDATE/ALTER/…) run against a non-local server.
 #
 # There is no subcommand argv the way kubectl/helm have one — the verb is
@@ -19,7 +19,7 @@
 
 . "$GUARD_DIR/guards/_sql.sh"
 
-GUARD_BINS='mysql'
+GUARD_BINS='mysql mariadb'
 GUARD_STYLE='sql'
 GUARD_HELP_TOKENS='--help|-\?'
 GUARD_REASON_TAIL='Only a host shown to be this machine passes; explicit user confirmation required.'

@@ -36,6 +36,9 @@ guard_classify_extra() {
   local group="${GUARD_POS[0]:-}" verb="${GUARD_POS[1]:-}"
   [[ "$group" =~ ^($GLAB_LOCAL_GROUPS)$ ]] && return 1
   [[ "$group $verb" =~ ^($GLAB_SAFE_PAIRS)$ ]] && return 1
+  if [ "$group" = "api" ]; then
+    guard_scm_api; return $?
+  fi
   return 2
 }
 
@@ -49,6 +52,8 @@ guard_resolve_target() {
   # says nothing about it.
   if [ -z "$repo" ]; then
     case "$group" in
+      api)
+        repo=$(guard_scm_api_path 's#^/?(projects|groups|users)/([^/?]+).*#\1/\2#p') ;;
       repo|project)
         arg="${GUARD_POS[2]:-}"
         [ -n "$arg" ] && repo="$arg" ;;

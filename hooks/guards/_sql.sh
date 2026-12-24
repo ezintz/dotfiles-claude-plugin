@@ -119,6 +119,7 @@ guard_sql_reset() {
   GUARD_SQL_PAYLOAD=0; GUARD_SQL_HEREDOC=0; GUARD_SQL_FLAGS=''
   GUARD_SQL_PORT=''; GUARD_SQL_SOCKET=''; GUARD_SQL_CREDS=''
   GUARD_SQL_HOSTS=(); GUARD_SQL_CONNS=(); GUARD_SQL_FILES=()
+  GUARD_SQL_OPERANDS=()
 }
 guard_sql_reset
 guard_sql_parse() {
@@ -263,8 +264,7 @@ guard_sql_parse() {
           }
           continue
         }
-        npos++
-        emit("pos" (npos == 1 ? "" : "rest"), w)
+        emit("operand", w)
         v = sql_verb(w); if (v != "") print "loose " v
       }
     }')
@@ -277,7 +277,8 @@ guard_sql_parse() {
       loose)    GUARD_SQL_LOOSE="$val" ;;
       flag)     GUARD_SQL_FLAGS="$GUARD_SQL_FLAGS $val" ;;
       h)        GUARD_SQL_HOSTS[${#GUARD_SQL_HOSTS[@]}]="$val" ;;
-      d|pos)    GUARD_SQL_CONNS[${#GUARD_SQL_CONNS[@]}]="$val" ;;
+      d)        GUARD_SQL_CONNS[${#GUARD_SQL_CONNS[@]}]="$val" ;;
+      operand)  GUARD_SQL_OPERANDS[${#GUARD_SQL_OPERANDS[@]}]="$val" ;;
       f)        [ "$val" = - ] || GUARD_SQL_FILES[${#GUARD_SQL_FILES[@]}]="$val" ;;
       o)        GUARD_SQL_PORT="$val" ;;
       s)        GUARD_SQL_SOCKET="$val" ;;

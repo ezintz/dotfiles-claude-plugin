@@ -22,6 +22,11 @@ GUARD_SQL_LONG='host:h:2 port:o:2 command:q:2 file:f:3 dbname:d:1 field-separato
 
 guard_classify_extra() { guard_sql_classify; }
 
-guard_resolve_target() { guard_sql_target 'PGHOST|PGHOSTADDR|PGSERVICE'; }
+guard_resolve_target() {
+  # psql's first operand is a dbname, and so may be a conninfo string or a URI.
+  [ ${#GUARD_SQL_OPERANDS[@]} -eq 0 ] \
+    || GUARD_SQL_CONNS[${#GUARD_SQL_CONNS[@]}]="${GUARD_SQL_OPERANDS[0]}"
+  guard_sql_target 'PGHOST|PGHOSTADDR|PGSERVICE'
+}
 
 GUARD_SAFE_TARGET="$GUARD_SQL_SAFE"
