@@ -21,7 +21,8 @@ guard_resolve_target() {
   # 2) an in-command `use-context` switch — that one is read from the whole
   #    command line because it changes what a *later* segment inherits,
   # 3) fall back to the current context.
-  ctx=$(printf '%s' "$seg" | grep -oE -- '--(kube-)?context[= ][^[:space:]]+' | head -n1 | sed -E 's/^--(kube-)?context[= ]//' | tr -d '"'"'"'')
+  guard_flag_values '--context|--kube-context'
+  ctx=$(guard_first_unsafe "$GUARD_KUBE_LOCAL_CONTEXTS")
   if [ -z "$ctx" ]; then
     ctx=$(printf '%s' "$GUARD_CMD" | grep -oE 'use-context[[:space:]]+[^[:space:]]+' | head -n1 | awk '{print $2}')
   fi

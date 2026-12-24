@@ -71,7 +71,10 @@ guard_classify_extra() {
 guard_resolve_target() {
   local inv hosts limit
 
-  inv=$(guard_flag_value '-i|--inventory|--inventory-file')
+  # Repeated -i adds an inventory instead of replacing one.
+  guard_flag_values '-i|--inventory|--inventory-file'
+  inv="${GUARD_VALUES[*]-}"
+  inv="${inv// / + }"
   [ -n "$inv" ] || inv=$(guard_env_value 'ANSIBLE_INVENTORY')
   [ -n "$inv" ] || inv="${ANSIBLE_INVENTORY:-}"
   [ -n "$inv" ] || inv='default inventory'

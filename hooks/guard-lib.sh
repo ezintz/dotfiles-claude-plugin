@@ -2393,14 +2393,52 @@ guard_is_remote_wrapper() {
   return 0
 }
 
-# guard_flag_value <flag-alternation> — value of a flag given on the
-# current segment (`-R owner/repo`, `--hostname=example.com`), or nothing.
+# guard_flag_values <flag-alternation> — every value the invocation gives any of
+# these flags, into GUARD_VALUES[]: `--host x`, `--host=x`, `-h x`, and for a
+# one-letter flag the attached `-hx`. Read off GUARD_ARGS, so a flag that
+# belongs to a wrapper, or follows `--`, does not count.
+GUARD_VALUES=()
+guard_flag_values() {
+  local i=0 n=${#GUARD_ARGS[@]} t
+  GUARD_VALUES=()
+  while [ $i -lt $n ]; do
+    t="${GUARD_ARGS[$i]}"
+    i=$((i + 1))
+    case "$t" in
+      --) break ;;
+      --*=*) [[ "${t%%=*}" =~ ^($1)$ ]] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#*=}" ;;
+      -*)
+        if [[ "$t" =~ ^($1)$ ]]; then
+          [ $i -lt $n ] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${GUARD_ARGS[$i]}"
+          i=$((i + 1))
+        elif [[ "$t" != --* && "${t:0:2}" =~ ^($1)$ ]]; then
+          t="${t:2}"
+          GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#=}"
+        elif [[ "$t" == *=* && "${t%%=*}" =~ ^($1)$ ]]; then
+          GUARD_VALUES[${#GUARD_VALUES[@]}]="${t#*=}"          # terraform's -chdir=x
+        fi ;;
+    esac
+  done
+}
+
+# guard_flag_value <flag-alternation> — the value that takes effect, or nothing.
+# The last one: every tool guarded here lets a repeated flag override itself,
+# and naming the first in a prompt is how the second gets approved.
 guard_flag_value() {
-  printf '%s' "$GUARD_SEG" \
-    | grep -oE -- "(^|[[:space:]])($1)[= ][^[:space:]]+" \
-    | head -n1 \
-    | sed -E "s/.*($1)[= ]//" \
-    | tr -d '"'"'"''
+  guard_flag_values "$1"
+  [ ${#GUARD_VALUES[@]} -gt 0 ] && printf '%s' "${GUARD_VALUES[$((${#GUARD_VALUES[@]} - 1))]}"
+}
+
+# guard_first_unsafe <safe-regex> — the first of GUARD_VALUES[] that does not
+# match, else the last of them. For a target flag given more than once: which
+# occurrence wins is the tool's business, one of them being remote is reason
+# enough to ask.
+guard_first_unsafe() {
+  local v
+  for v in ${GUARD_VALUES[@]+"${GUARD_VALUES[@]}"}; do
+    [[ "$v" =~ $1 ]] || break
+  done
+  printf '%s' "${v:-}"
 }
 
 # guard_env_value <var-name> — value of `VAR=…` prefixed onto the current

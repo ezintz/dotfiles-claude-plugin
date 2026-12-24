@@ -40,7 +40,8 @@ guard_resolve_target() {
   if guard_is_remote_wrapper; then
     printf '(remote via %s)' "$GUARD_HEAD"; return 0
   fi
-  ctx=$(guard_flag_value '--kube-context')
+  guard_flag_values '--kube-context'
+  ctx=$(guard_first_unsafe "$GUARD_KUBE_LOCAL_CONTEXTS")
   if [ -n "$ctx" ]; then
     printf '%s' "$ctx"
   else

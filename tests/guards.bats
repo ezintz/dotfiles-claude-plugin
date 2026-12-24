@@ -866,6 +866,51 @@ EOF"
 }
 
 # =============================================================================
+# option values, read the way the tools read them
+# =============================================================================
+
+@test "options: a value attached to a short option" {
+  assert_ask 'mysql -hprod-db.internal -e "drop table t"'
+  assert_ask 'mysql -uroot -hprod-db.internal -P3306 db -e "truncate t"'
+  assert_ask "mysql -h prod-db.internal -e'drop table t'"
+  assert_ask 'psql -hprod-db.internal -c "drop table t"'
+  assert_reason 'psql -hprod-db.internal -c"drop table t"' 'host prod-db.internal'
+  assert_reason 'gh pr merge 3 -Racme/prod-infra' 'repo acme/prod-infra'
+  assert_pass 'mysql -hprod-db.internal -e"select 1"'
+  assert_pass 'psql -hlocalhost -c "drop table t"'
+}
+
+@test "options: a statement behind bundled flags or a shortened long option" {
+  assert_ask 'mysql -h prod-db.internal -Nse "drop table t"'
+  assert_ask 'psql -h prod-db.internal -Atc "drop table t"'
+  assert_ask 'mysql --hos=prod-db.internal --exec="drop table t"'
+  assert_ask 'psql --ho prod-db.internal --comm "drop table t"'
+  assert_pass 'mysql -h prod-db.internal -Nse "select 1"'
+  assert_pass 'psql -h prod-db.internal -Atc "select 1"'
+}
+
+@test "options: a repeated target is local only if every occurrence is" {
+  assert_ask 'mysql -h localhost -h prod-db.internal -e "drop table t"'
+  assert_ask 'psql -h localhost -h prod-db.internal -c "drop table t"'
+  assert_ask 'kubectl --context orbstack --context wonka-factory delete pod x'
+  assert_ask 'kubectl --context=orbstack delete pod x --context=wonka-factory'
+  assert_ask 'kubectl --context wonka-factory delete pod x --context orbstack'
+  assert_ask 'helm --kube-context orbstack --kube-context wonka-factory uninstall x'
+  assert_ask 'helmfile --kube-context orbstack --kube-context wonka-factory apply'
+  assert_reason 'kubectl --context orbstack --context wonka-factory delete pod x' 'wonka-factory'
+  assert_pass 'mysql -h localhost -h 127.0.0.1 -e "drop table t"'
+  assert_pass 'kubectl --context orbstack --context kind-dev delete pod x'
+  assert_pass 'helm --kube-context orbstack --kube-context orbstack uninstall x'
+}
+
+@test "options: the prompt names the value that takes effect" {
+  assert_reason 'argocd app sync x --server a.example.com --server b.example.com' 'b.example.com'
+  assert_reason 'openstack --os-cloud dev --os-cloud moonbase server delete x' 'moonbase'
+  assert_reason 'terraform -chdir=envs/moonbase apply -var-file=a.tfvars -var-file=b.tfvars' 'dir=envs/moonbase, var-file=a.tfvars,b.tfvars'
+  assert_reason 'ansible-playbook site.yml -i staging -i production' 'staging + production'
+}
+
+# =============================================================================
 # gh / glab — collaboration passes, publishing and destruction ask
 # =============================================================================
 

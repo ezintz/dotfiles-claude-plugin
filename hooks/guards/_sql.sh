@@ -297,6 +297,17 @@ guard_sql_file_contents() {
   head -c 65536 "$file" 2>/dev/null
 }
 
+# guard_sql_host — the host this invocation names, into $GUARD_SQL_HOST: the
+# first that is not this machine when it names several, or nothing.
+GUARD_SQL_LOCAL='^(localhost|127\.0\.0\.1|::1|\[::1\]|/.*)$'
+GUARD_SQL_HOST=''
+guard_sql_host() {
+  GUARD_SQL_HOST=''
+  for GUARD_SQL_HOST in ${GUARD_SQL_HOSTS[@]+"${GUARD_SQL_HOSTS[@]}"}; do
+    [[ "$GUARD_SQL_HOST" =~ $GUARD_SQL_LOCAL ]] || break
+  done
+}
+
 # guard_sql_pipe_input — the last pipeline stage feeding the invocation's
 # standard input, into $GUARD_SQL_UPSTREAM, or 1 when nothing is piped into it.
 # guard_segments splits on `|`, so the relationship only survives in the raw

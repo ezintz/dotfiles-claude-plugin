@@ -69,8 +69,10 @@ guard_classify_extra() {
 # one in the prompt is how the second gets approved.
 guard_resolve_target() {
   local seg="$GUARD_SEG" bin_path chdir varfiles ws target
-  chdir=$(printf '%s' "$seg"    | grep -oE -- '-chdir=[^[:space:]]+' | head -n1 | sed 's/^-chdir=//' | tr -d '"'"'"'')
-  varfiles=$(printf '%s' "$seg" | grep -oE -- '-var-file[= ][^[:space:]]+' | sed -E 's/^-var-file[= ]//' | tr -d '"'"'"'' | paste -sd, -)
+  chdir=$(guard_flag_value '-chdir')
+  guard_flag_values '-var-file|--var-file'
+  varfiles="${GUARD_VALUES[*]-}"
+  varfiles="${varfiles// /,}"
   ws=$(printf '%s' "$seg"       | grep -oE '(^|[;&|[:space:]])TF_WORKSPACE=[^[:space:]]+' | head -n1 | sed -E 's/.*TF_WORKSPACE=//' | tr -d '"'"'"'')
 
   # TF_WORKSPACE wins wherever it comes from, then ask the binary itself.

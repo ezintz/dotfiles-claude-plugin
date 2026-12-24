@@ -42,7 +42,8 @@ guard_resolve_target() {
     printf 'conninfo host %s' "$m"; return 0
   fi
 
-  host="${GUARD_SQL_HOSTS[0]:-}"
+  guard_sql_host
+  host="$GUARD_SQL_HOST"
   [ -n "$host" ] || host=$(guard_env_value 'PGHOST')
   [ -n "$host" ] || host="${PGHOST:-}"
 

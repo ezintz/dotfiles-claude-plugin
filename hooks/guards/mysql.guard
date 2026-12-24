@@ -49,7 +49,8 @@ guard_resolve_target() {
   if [ -n "$GUARD_SQL_SOCKET" ]; then
     printf 'socket %s' "$GUARD_SQL_SOCKET"; return 0
   fi
-  host="${GUARD_SQL_HOSTS[0]:-}"
+  guard_sql_host
+  host="$GUARD_SQL_HOST"
   [ -n "$host" ] || host=$(guard_env_value 'MYSQL_HOST')
   [ -n "$host" ] || host="${MYSQL_HOST:-}"
 
