@@ -64,7 +64,11 @@ if [ ! -x "$GUARD_JQ" ]; then
   exit 0
 fi
 
-GUARD_INPUT=$(guard_input) || exit 0
+# Printed without jq, which is the likeliest thing to have failed here.
+if ! GUARD_INPUT=$(guard_input); then
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env-guard could not read its input (jq failed, or the payload is not the JSON it expects), so this command has not been checked. Explicit user confirmation required."}}'
+  exit 0
+fi
 # No newline back means no command field at all (a non-Bash tool call).
 case "$GUARD_INPUT" in
   *'

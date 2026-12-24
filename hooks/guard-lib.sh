@@ -48,14 +48,26 @@ GUARD_REMOTE_HEADS='ssh|scp|docker|podman|nerdctl|lima|colima|multipass|vagrant|
 # --- input / output ---------------------------------------------------------
 
 # Read the hook JSON on stdin, print the working directory on the first line
-# and the command on every line after it.
+# and the command on every line after it. Non-zero when the input is anything
+# but one object whose command, if it has one, is a string: the caller asks
+# then, because a payload the hook cannot read is one it has not checked.
 #
 # One jq call for both — stdin can only be consumed once, and forking jq twice
 # on every Bash tool call to read two fields is not worth it. The cwd goes
 # first because the command is the field that can span lines; a caller that
 # gets no newline back got no command and should stop.
+#
+# -s, because without it jq prints the first value and only then trips over
+# whatever follows it, and an empty stdin is no error at all.
 guard_input() {
-  "$GUARD_JQ" -r '(.cwd // "") + "\n" + (.tool_input.command // "")' 2>/dev/null
+  "$GUARD_JQ" -rs '
+    if length == 1 and (.[0] | type) == "object" then .[0]
+    else error("expected one JSON object") end
+    | (.cwd // "") as $cwd
+    | .tool_input.command as $cmd
+    | if ($cwd | type) == "string" and ($cmd == null or ($cmd | type) == "string")
+      then $cwd + "\n" + ($cmd // "")
+      else error("cwd or command is not a string") end' 2>/dev/null
 }
 
 # Emit permissionDecision "ask" with <reason> and exit.

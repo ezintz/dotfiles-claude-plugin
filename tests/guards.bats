@@ -593,10 +593,47 @@ helm template test chart'
   assert_pass 'ls -la && pwd'
 }
 
-@test "malformed or empty hook input is ignored" {
-  run --separate-stderr "$HOOK" <<<'{}'
+# raw_hook <stdin> — the hook on a payload run_hook would never build.
+raw_hook() {
+  run --separate-stderr env PATH="${RAW_PATH:-${BATS_TEST_DIRNAME}/stubs:$PATH}" \
+    "$HOOK" <<<"$1"
+}
+
+assert_raw_ask() { # <stdin>
+  raw_hook "$1"
+  [ "$status" -eq 0 ] && printf '%s' "$output" | grep -q '"permissionDecision":"ask"' || {
+    echo "expected ask for the payload: $1"
+    echo "  status $status, out: ${output:-<empty>}"
+    return 1
+  }
+}
+
+@test "input: a payload the hook cannot read asks" {
+  local cmd='kubectl --context wonka-factory delete pod x'
+  assert_raw_ask 'not json'
+  assert_raw_ask ''
+  assert_raw_ask "{\"cwd\":\"/tmp\",\"tool_input\":{\"command\":\"$cmd\""
+  assert_raw_ask "{\"cwd\":\"/tmp\",\"tool_input\":{\"command\":[\"$cmd\"]}}"
+  assert_raw_ask "{\"cwd\":\"/tmp\",\"tool_input\":{\"command\":\"$cmd\"}} trailing"
+  assert_raw_ask '[]'
+}
+
+@test "input: a failing jq asks" {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\nexit 5\n' > "$BATS_TEST_TMPDIR/bin/jq"
+  chmod +x "$BATS_TEST_TMPDIR/bin/jq"
+  RAW_PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    assert_raw_ask '{"cwd":"/tmp","tool_input":{"command":"kubectl delete pod x"}}'
+}
+
+@test "input: a valid payload without a command passes" {
+  raw_hook '{}'
   [ -z "$output" ]
-  run --separate-stderr "$HOOK" <<<'not json'
+  raw_hook '{"cwd":"/tmp","tool_input":{}}'
+  [ -z "$output" ]
+  raw_hook '{"cwd":"/tmp","tool_input":{"command":""}}'
+  [ -z "$output" ]
+  raw_hook '{"tool_input":{"command":"ls"}}'
   [ -z "$output" ]
 }
 
