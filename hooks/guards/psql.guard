@@ -14,7 +14,7 @@
 GUARD_BINS='psql'
 GUARD_STYLE='sql'
 GUARD_HELP_TOKENS='--help|-\?'
-GUARD_REASON_TAIL='psql has no local-safe target beyond localhost/socket; explicit user confirmation required.'
+GUARD_REASON_TAIL='Only a host shown to be this machine passes; explicit user confirmation required.'
 
 # From psql's long_options[] and optstring (src/bin/psql/startup.c).
 GUARD_SQL_SHORT='hhpocqffddF.L.o.P.R.T.U.v.'
@@ -22,51 +22,6 @@ GUARD_SQL_LONG='host:h:2 port:o:2 command:q:2 file:f:3 dbname:d:1 field-separato
 
 guard_classify_extra() { guard_sql_classify; }
 
-# Read per segment for the same reason mysql.guard is.
-guard_resolve_target() {
-  local seg="$GUARD_SEG" host port service m
+guard_resolve_target() { guard_sql_target 'PGHOST|PGHOSTADDR|PGSERVICE'; }
 
-  if guard_is_remote_wrapper; then
-    printf '(remote via %s)' "$GUARD_HEAD"; return 0
-  fi
-
-  # A connection URI or conninfo string overrides -h/-p wherever it appears
-  # (as -d/--dbname's value or a bare positional), so check for one first.
-  m=$(printf '%s' "$seg" | grep -oE 'postgres(ql)?://[^[:space:]]+' | head -n1)
-  if [ -n "$m" ]; then
-    printf 'uri host %s' "$(printf '%s' "$m" | sed -E 's#^postgres(ql)?://([^/@]*@)?([^/:?]+).*#\3#')"
-    return 0
-  fi
-  m=$(printf '%s' "$seg" | grep -oE '(^|[[:space:]"'"'"'])host=[^[:space:]"'"'"']+' | head -n1 | sed -E 's/.*host=//')
-  if [ -n "$m" ]; then
-    printf 'conninfo host %s' "$m"; return 0
-  fi
-
-  guard_sql_host
-  host="$GUARD_SQL_HOST"
-  [ -n "$host" ] || host=$(guard_env_value 'PGHOST')
-  [ -n "$host" ] || host="${PGHOST:-}"
-
-  if [ -z "$host" ]; then
-    service=$(guard_env_value 'PGSERVICE')
-    [ -n "$service" ] || service="${PGSERVICE:-}"
-    if [ -n "$service" ]; then
-      # A service name resolves through pg_service.conf, which is not read
-      # here — the target it points at is not visible on the command line.
-      printf 'service %s (unresolved)' "$service"; return 0
-    fi
-  fi
-
-  port="$GUARD_SQL_PORT"
-  [ -n "$port" ] || port=$(guard_env_value 'PGPORT')
-
-  if [ -n "$port" ]; then
-    printf 'host %s port %s' "${host:-localhost}" "$port"
-  else
-    printf 'host %s' "${host:-localhost}"
-  fi
-}
-
-# No -h/--host/PGHOST, no URI/conninfo host and no PGSERVICE means the client
-# default: connect via the local Unix socket.
-GUARD_SAFE_TARGET='^host (localhost|127\.0\.0\.1)( port [0-9]+)?$|^uri host (localhost|127\.0\.0\.1)$|^conninfo host (localhost|127\.0\.0\.1)$'
+GUARD_SAFE_TARGET="$GUARD_SQL_SAFE"

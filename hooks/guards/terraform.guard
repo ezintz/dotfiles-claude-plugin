@@ -68,15 +68,24 @@ guard_classify_extra() {
 # && terraform -chdir=prod apply` is two different targets, and naming the first
 # one in the prompt is how the second gets approved.
 guard_resolve_target() {
-  local seg="$GUARD_SEG" bin_path chdir varfiles ws target
+  local bin_path chdir varfiles ws target
   chdir=$(guard_flag_value '-chdir')
   guard_flag_values '-var-file|--var-file'
   varfiles="${GUARD_VALUES[*]-}"
   varfiles="${varfiles// /,}"
-  ws=$(printf '%s' "$seg"       | grep -oE '(^|[;&|[:space:]])TF_WORKSPACE=[^[:space:]]+' | head -n1 | sed -E 's/.*TF_WORKSPACE=//' | tr -d '"'"'"'')
 
-  # TF_WORKSPACE wins wherever it comes from, then ask the binary itself.
+  # TF_WORKSPACE wins wherever it comes from, then a switch this command makes
+  # itself, then what the binary reports for now.
+  ws=''
+  guard_assigned 'TF_WORKSPACE' && ws="${GUARD_VALUES[*]}"
   [ -n "$ws" ] || ws="${TF_WORKSPACE:-}"
+  if [ -z "$ws" ]; then
+    case "$GUARD_ALL_SEGMENTS" in *workspace*)
+      ws=$(printf '%s\n' "$GUARD_ALL_SEGMENTS" \
+        | sed -nE 's/^.*(terraform|tofu)[[:space:]].*workspace[[:space:]]+(select|new)[[:space:]]+((-[^[:space:]]+)[[:space:]]+)*([^[:space:]]+).*$/\5/p' \
+        | tr -d "\"'" | paste -sd, -) ;;
+    esac
+  fi
   if [ -z "$ws" ]; then
     bin_path="$(command -v "$GUARD_BIN" || echo "/opt/homebrew/bin/$GUARD_BIN")"
     if [ -n "$chdir" ]; then

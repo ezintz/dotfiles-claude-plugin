@@ -221,6 +221,7 @@ guard_sql_parse() {
     }
 
     END {
+      print "read 1"
       at = locate(text, 0)
       if (!at) { print "loose " sql_verb(text); exit }
       n = length(shorts)
@@ -289,23 +290,128 @@ EOF
 }
 
 # guard_sql_file_contents <file> — bounded read (64 KiB, same cap
-# guard_script_bodies uses), or nothing if unreadable.
+# guard_script_bodies uses), or non-zero if there is nothing to read: relative
+# to where the command will be by then, and not at all when that, or the name,
+# is only known to the shell.
 guard_sql_file_contents() {
   local file="$1"
-  case "$file" in "~/"*) file="$HOME/${file#\~/}" ;; esac
+  case "$file" in
+    "~/"*)       file="$HOME/${file#\~/}" ;;
+    /*)          ;;
+    *'$'*|*'`'*) return 1 ;;
+    *)           [ -n "$GUARD_SEG_DIR" ] || return 1
+                 file="$GUARD_SEG_DIR/$file" ;;
+  esac
   [ -f "$file" ] && [ -r "$file" ] || return 1
   head -c 65536 "$file" 2>/dev/null
 }
 
-# guard_sql_host — the host this invocation names, into $GUARD_SQL_HOST: the
-# first that is not this machine when it names several, or nothing.
-GUARD_SQL_LOCAL='^(localhost|127\.0\.0\.1|::1|\[::1\]|/.*)$'
-GUARD_SQL_HOST=''
-guard_sql_host() {
-  GUARD_SQL_HOST=''
-  for GUARD_SQL_HOST in ${GUARD_SQL_HOSTS[@]+"${GUARD_SQL_HOSTS[@]}"}; do
-    [[ "$GUARD_SQL_HOST" =~ $GUARD_SQL_LOCAL ]] || break
+# guard_sql_target [<variable-regex>] — prints where this invocation connects.
+# <variable-regex> names the variables that set the client's host.
+#
+# "Local" has to be shown, not assumed. With no host on the command line the
+# client asks its option file, its service file and the environment of a shell
+# this hook is not running in, and a connection string held in a variable says
+# nothing at all, so both are reported as what they are and fall outside
+# GUARD_SQL_SAFE. Any host that is not this machine decides, whichever of
+# several the client would end up using.
+GUARD_SQL_LOCAL='localhost|127\.0\.0\.1|::1|\[::1\]|/.*|%2[Ff].*'
+GUARD_SQL_SAFE="^(uri |conninfo )?host ($GUARD_SQL_LOCAL)( port [0-9]+| \(.*\))?\$|^socket /"
+guard_sql_target() {
+  local vars="${1:-}" v t local_target='' opaque=''
+  GUARD_SQL_TARGETS=()
+
+  if guard_is_remote_wrapper; then
+    printf '(remote via %s)' "$GUARD_HEAD"; return 0
+  fi
+  if [ -n "$GUARD_SQL_CREDS" ]; then
+    # A stored login path or an option file: the host it points at is not
+    # visible on the command line.
+    printf '(login-path or defaults-file "%s"; target not locally resolvable)' "$GUARD_SQL_CREDS"
+    return 0
+  fi
+
+  for v in ${GUARD_SQL_HOSTS[@]+"${GUARD_SQL_HOSTS[@]}"}; do
+    GUARD_SQL_TARGETS[${#GUARD_SQL_TARGETS[@]}]="host $v${GUARD_SQL_PORT:+ port $GUARD_SQL_PORT}"
   done
+  for v in ${GUARD_SQL_CONNS[@]+"${GUARD_SQL_CONNS[@]}"}; do
+    guard_sql_connection "$v" || opaque="$v"
+  done
+  if [ -n "$vars" ] && guard_assigned "$vars"; then
+    for v in "${GUARD_VALUES[@]}"; do
+      case "$GUARD_ASSIGNED" in
+        *"PGSERVICE=$v"*) v="service $v (unresolved)" ;;
+        *) v="host $v" ;;
+      esac
+      GUARD_SQL_TARGETS[${#GUARD_SQL_TARGETS[@]}]="$v"
+    done
+  fi
+
+  for t in ${GUARD_SQL_TARGETS[@]+"${GUARD_SQL_TARGETS[@]}"}; do
+    [[ "$t" =~ $GUARD_SQL_SAFE ]] || { printf '%s' "$t"; return 0; }
+    local_target="$t"
+  done
+  # Next to a literal local host, `-d "$DB"` is a database name. psql would
+  # also take a whole URI there and let it override the host, so a variable
+  # that is named like one still counts.
+  if [ -n "$opaque" ] && [ -n "$local_target" ]; then
+    [[ "$opaque" =~ [Uu][Rr][LlIi]|[Dd][Ss][Nn]|[Cc][Oo][Nn][Nn] ]] || opaque=''
+  fi
+  if [ -n "$opaque" ]; then
+    printf 'connection %s (cannot be resolved from here)' "$opaque"; return 0
+  fi
+  if [ -n "$local_target" ]; then
+    printf '%s' "$local_target"; return 0
+  fi
+  if [ -n "$GUARD_SQL_SOCKET" ]; then
+    printf 'socket %s' "$GUARD_SQL_SOCKET"; return 0
+  fi
+  # Reached through a container runtime that guard_is_remote_wrapper found to
+  # be on this machine, or through kubectl, whose own profile judges the
+  # cluster: without a host the client talks to the server beside it.
+  if [[ "$GUARD_HEAD" =~ ^($GUARD_CONTAINER_HEADS|$GUARD_LOCAL_VM_HEADS|kubectl)$ ]]; then
+    printf 'host localhost (inside the container)'; return 0
+  fi
+  if [ -n "${PGSERVICE:-}" ] && [[ PGSERVICE =~ ^($vars)$ ]]; then
+    printf 'service %s (unresolved)' "$PGSERVICE"; return 0
+  fi
+  printf 'a host the command does not name (add -h localhost if it is local)'
+}
+
+# guard_sql_connection <value> — adds the hosts of a libpq connection URI or
+# conninfo string to GUARD_SQL_TARGETS[]; a plain database name adds none.
+# Returns 1 when the value is only known once the shell expands it.
+guard_sql_connection() {
+  local c="$1" rest auth part query=''
+  local IFS=,
+  case "$c" in
+    postgres://*|postgresql://*)
+      rest="${c#*://}"
+      auth="${rest%%[/?]*}"
+      auth="${auth##*@}"
+      for part in $auth; do
+        case "$part" in
+          \[*) part="${part%%]*}]" ;;
+          *)   part="${part%%:*}" ;;
+        esac
+        [ -n "$part" ] && GUARD_SQL_TARGETS[${#GUARD_SQL_TARGETS[@]}]="uri host $part"
+      done
+      case "$rest" in *\?*) query="${rest#*\?}" ;; esac
+      IFS='&' ;;
+    *=*) query="$c"; IFS=' ' ;;
+    *'$'*|*'`'*) return 1 ;;
+    *) return 0 ;;
+  esac
+  for part in $query; do
+    part="${part//\'/}"
+    case "$part" in
+      host=?*|hostaddr=?*) GUARD_SQL_TARGETS[${#GUARD_SQL_TARGETS[@]}]="conninfo host ${part#*=}" ;;
+      service=?*)          GUARD_SQL_TARGETS[${#GUARD_SQL_TARGETS[@]}]="service ${part#*=} (unresolved)" ;;
+      *=*) ;;
+      *'$'*|*'`'*) return 1 ;;
+    esac
+  done
+  return 0
 }
 
 # guard_sql_pipe_input — the last pipeline stage feeding the invocation's
@@ -343,7 +449,7 @@ guard_sql_pipe_input() {
 # a script — there is nothing to scan and the invocation asks: a restore is not
 # a thing to discover afterwards.
 guard_sql_pipe_classify() {
-  local up head kw sql t i n
+  local up head kw sql t i n named=0
   guard_sql_pipe_input || return 1
   up="$GUARD_SQL_UPSTREAM"
   guard_tokenize "$up"
@@ -361,16 +467,29 @@ guard_sql_pipe_classify() {
       GUARD_ACTION="SQL $kw (piped)"
       return 0 ;;
     cat)
+      case "$up" in
+        *'<<'*)
+          sql=$(guard_heredoc_body_for "$GUARD_RAW_CMD" "$up")
+          kw=$(printf '%s\n' "$sql" | guard_sql_destructive_word) || return 1
+          GUARD_ACTION="SQL $kw (heredoc)"
+          return 0 ;;
+      esac
       i=1
       while [ $i -lt $n ]; do
         t="${GUARD_TOKENS[$i]}"
         i=$((i + 1))
         case "$t" in -*) continue ;; esac
-        kw=$(guard_sql_file_contents "$t" | guard_sql_destructive_word) || continue
+        named=1
+        if ! sql=$(guard_sql_file_contents "$t"); then
+          GUARD_ACTION="SQL piped from $t (which cannot be read)"
+          return 0
+        fi
+        kw=$(printf '%s\n' "$sql" | guard_sql_destructive_word) || continue
         GUARD_ACTION="SQL $kw (piped from $t)"
         return 0
       done
-      return 1 ;;
+      # With no file to name, cat passes on what something else wrote.
+      [ $named -eq 0 ] || return 1 ;;
   esac
 
   GUARD_ACTION="piped SQL (from $head)"
@@ -383,7 +502,7 @@ guard_sql_pipe_classify() {
 # finally standard input from a pipe — which is only consulted when no other
 # channel supplied a statement, since a client given -e/-f never reads stdin.
 guard_sql_classify() {
-  local kw file
+  local kw file sql
 
   guard_sql_locate
   if ! guard_sql_parse; then
@@ -420,7 +539,11 @@ guard_sql_classify() {
 
   for file in ${GUARD_SQL_FILES[@]+"${GUARD_SQL_FILES[@]}"}; do
     GUARD_SQL_PAYLOAD=1
-    if kw=$(guard_sql_file_contents "$file" | guard_sql_destructive_word); then
+    if ! sql=$(guard_sql_file_contents "$file"); then
+      GUARD_ACTION="SQL from $file (which cannot be read)"
+      return 0
+    fi
+    if kw=$(printf '%s\n' "$sql" | guard_sql_destructive_word); then
       GUARD_ACTION="SQL $kw (file $file)"
       return 0
     fi

@@ -2441,6 +2441,34 @@ guard_first_unsafe() {
   printf '%s' "${v:-}"
 }
 
+# guard_target_assignments <segments> — every `NAME=value` in them that points a
+# guarded tool somewhere else, one per line. Anywhere in the command, because
+# `export PGHOST=…` three lines up aims a psql as much as a prefix does; which
+# of them reaches which invocation is not worth guessing at. Text a command
+# only prints or searches is left out.
+GUARD_PRINTERS='echo|printf|grep|egrep|fgrep|rg|ag'
+guard_target_assignments() {
+  printf '%s\n' "$1" \
+    | grep -vE "^[[:space:]]*(#|($GUARD_PRINTERS)([[:space:]]|\$))" \
+    | grep -oE '(^|[^A-Za-z0-9_])(KUBECONFIG|HELM_KUBE[A-Z_]*|PGHOST|PGHOSTADDR|PGSERVICE|MYSQL_HOST|TF_WORKSPACE)=[^[:space:]]*' \
+    | sed -E 's/^[^A-Z]//' | tr -d "\"'\\\\"
+}
+
+# guard_assigned <name-regex> — the values assigned to matching variables in
+# this command, into GUARD_VALUES[]; non-zero when there are none.
+GUARD_ASSIGNED=''
+guard_assigned() {
+  local line
+  GUARD_VALUES=()
+  [ -n "$GUARD_ASSIGNED" ] || return 1
+  while IFS= read -r line; do
+    [[ "${line%%=*}" =~ ^($1)$ ]] && GUARD_VALUES[${#GUARD_VALUES[@]}]="${line#*=}"
+  done <<EOF
+$GUARD_ASSIGNED
+EOF
+  [ ${#GUARD_VALUES[@]} -gt 0 ]
+}
+
 # guard_env_value <var-name> — value of `VAR=…` prefixed onto the current
 # segment, or nothing. An inherited value is the caller's job to fall back to.
 guard_env_value() {

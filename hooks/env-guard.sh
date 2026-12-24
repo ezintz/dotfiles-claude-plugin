@@ -184,6 +184,11 @@ $(guard_make_recipes "$GUARD_ALL_SEGMENTS")
 $(guard_shell_pipes "$GUARD_PIPE_CMD")
 $(guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS")"
 
+case "$GUARD_ALL_SEGMENTS" in
+  *KUBECONFIG=*|*HELM_KUBE*=*|*PGHOST*=*|*PGSERVICE=*|*MYSQL_HOST=*|*TF_WORKSPACE=*)
+    GUARD_ASSIGNED=$(guard_target_assignments "$GUARD_ALL_SEGMENTS") ;;
+esac
+
 # A marker counts only at the start of a line, where the helpers print it; the
 # first line is always a segment, which guard_segments keeps marker-free.
 GUARD_NL='
@@ -354,14 +359,19 @@ for guard_profile in "${GUARD_PROFILES[@]}"; do
   # strength of the local one.
   GUARD_SRC=''
   GUARD_SQL_REST=''
+  # Where a `cd` earlier in the command has moved to; empty when unknown.
+  GUARD_SEG_DIR="$GUARD_CWD"
   while IFS= read -r guard_seg; do
     [ -n "$guard_seg" ] || continue
     # Provenance marker from one of the expanders: everything after it came out
     # of that script / recipe / heredoc / pipe until the next marker, and the
     # prompt says so (guard_where).
     case "$guard_seg" in
-      '#guard-src:'*) GUARD_SRC="${guard_seg#\#guard-src:}"; continue ;;
+      '#guard-src:'*) GUARD_SRC="${guard_seg#\#guard-src:}"; GUARD_SEG_DIR="$GUARD_CWD"; continue ;;
       '#guard-opaque-pipe '*) continue ;;
+    esac
+    case "$guard_seg" in
+      *cd*) guard_cd "$GUARD_SEG_DIR" "$guard_seg" && { GUARD_SEG_DIR="$GUARD_CD_DIR"; continue; } ;;
     esac
     GUARD_SEG="$guard_seg"
 

@@ -866,6 +866,61 @@ EOF"
 }
 
 # =============================================================================
+# a local context name proves nothing once something else picks the cluster
+# =============================================================================
+
+@test "kube target: an endpoint or identity flag overrides the context" {
+  export KUBE_TEST_CONTEXT=orbstack
+  assert_ask 'kubectl --server=https://prod.example.com:6443 delete pod x'
+  assert_ask 'kubectl -s https://prod.example.com:6443 delete pod x'
+  assert_ask 'kubectl --cluster prod-cluster delete pod x'
+  assert_ask 'kubectl --context orbstack --user prod-admin delete pod x'
+  assert_ask 'kubectl --token=xyz delete pod x'
+  assert_ask 'helm --kube-apiserver https://prod.example.com:6443 uninstall x'
+  assert_ask 'helm --kube-token xyz uninstall x'
+  # A token is not something to print back.
+  run_hook 'kubectl --token xyz123 delete pod x'
+  [[ "${output%%Command:*}" != *xyz123* ]]
+  assert_pass 'kubectl delete pod x'
+  assert_pass 'helm uninstall x'
+  assert_pass 'kubectl create rolebinding dev --clusterrole=edit --user=jane'
+  assert_pass 'kubectl exec pod-1 -- sh -s'
+}
+
+@test "kube target: a variable assigned anywhere in the command" {
+  export KUBE_TEST_CONTEXT=orbstack
+  assert_ask 'export KUBECONFIG=/tmp/prod.yaml; kubectl delete pod x'
+  assert_ask 'export KUBECONFIG=/tmp/prod.yaml
+kubectl --context orbstack delete pod x'
+  assert_ask 'HELM_KUBECONTEXT=wonka-factory helm uninstall x'
+  assert_ask 'HELM_KUBEAPISERVER=https://prod:6443 helm uninstall x'
+  assert_ask 'export KUBECONFIG=/tmp/prod.yaml; helmfile --kube-context orbstack apply'
+  printf 'export KUBECONFIG=/tmp/prod.yaml\n' > "$BATS_TEST_TMPDIR/env.sh"
+  assert_ask "source $BATS_TEST_TMPDIR/env.sh; kubectl delete pod x"
+  assert_pass 'echo "KUBECONFIG=$KUBECONFIG"; kubectl delete pod x'
+  assert_pass 'MY_KUBECONFIG=/tmp/x kubectl delete pod x'
+  assert_pass 'export KUBECONFIG=/tmp/prod.yaml; kubectl get pods'
+}
+
+@test "kube target: a context switch anywhere in the command" {
+  export KUBE_TEST_CONTEXT=orbstack
+  assert_ask 'kubectl config use-context orbstack && kubectl config use-context wonka-factory && kubectl delete pod x'
+  assert_ask 'kubectl config set current-context wonka-factory && kubectl delete pod x'
+  assert_ask 'kubectx wonka-factory && kubectl delete pod x'
+  assert_ask 'kubectx - && helm uninstall x'
+  assert_pass 'kubectl config use-context orbstack && kubectl delete pod x'
+  assert_pass 'kubectx kind-dev && kubectl delete pod x'
+  assert_pass 'kubectl config use-context wonka-factory && kubectl get pods'
+  assert_pass 'kubectl config use-context wonka-factory && kubectl --context orbstack delete pod x'
+}
+
+@test "terraform: the workspace named is the one the command ends up in" {
+  assert_reason 'export TF_WORKSPACE=production; terraform destroy' 'workspace=production'
+  assert_reason 'terraform workspace select production && terraform destroy' 'workspace=production'
+  assert_reason 'export TF_WORKSPACE=production; terragrunt destroy' 'workspace=production'
+}
+
+# =============================================================================
 # option values, read the way the tools read them
 # =============================================================================
 
@@ -1101,8 +1156,18 @@ EOF"
   assert_reason 'mysql -h prod-db.internal -e "DROP TABLE users"' 'prod-db.internal'
 }
 
-@test "mysql: the local default (no -h) passes" {
-  assert_pass 'mysql -e "DROP TABLE users"'
+@test "mysql: only a literal local host counts as local" {
+  assert_pass 'mysql -h localhost -e "DROP TABLE users"'
+  assert_pass 'mysql -h127.0.0.1 -P 3307 -e "DROP TABLE users"'
+  assert_pass 'mysql --socket=/tmp/mysql.sock -e "DROP TABLE users"'
+  # Without a host it is the option file's or the shell's to say, and neither
+  # is visible from here.
+  assert_ask 'mysql -e "DROP TABLE users"'
+  assert_ask 'mysql --protocol=tcp --port=3307 -e "drop table t"'
+  assert_ask 'mysql -h "$DB_HOST" -e "drop table t"'
+  assert_ask 'mysql -h $(cat host.txt | head -1) -e "drop table t"'
+  assert_ask 'export MYSQL_HOST=prod-db.internal; mysql -e "drop table t"'
+  assert_pass 'mysql -e "select 1"'
 }
 
 @test "mysql: a heredoc statement is classified, not just the opening line" {
@@ -1151,8 +1216,67 @@ EOF"
   assert_ask 'psql -h prod-db.internal -c "DROP TABLE users"'
 }
 
-@test "psql: the local default (no -h) passes" {
-  assert_pass 'psql -c "DROP TABLE users"'
+@test "psql: only a literal local host counts as local" {
+  assert_pass 'psql -h localhost -c "drop table t"'
+  assert_pass 'psql -h /var/run/postgresql -c "drop table t"'
+  assert_pass 'psql postgres://app:secret@localhost:5432/app -c "drop table t"'
+  assert_pass 'psql "host=127.0.0.1 dbname=app" -c "drop table t"'
+  assert_pass 'psql -h localhost -d "$DB_NAME" -c "drop table t"'
+  assert_pass 'export PGHOST=localhost; psql -c "drop table t"'
+  assert_ask 'psql -c "DROP TABLE users"'
+  assert_ask 'psql app -c "DROP TABLE users"'
+  assert_ask 'psql postgres:///app -c "drop table t"'
+}
+
+@test "psql: a connection the shell has yet to expand asks" {
+  assert_ask 'psql "$DATABASE_URL" -c "drop table t"'
+  assert_ask 'psql $DATABASE_URL -c "drop table t"'
+  assert_ask 'psql "${DATABASE_URL}" -c "drop table t"'
+  assert_ask 'psql "$(cat url.txt)" -c "drop table t"'
+  assert_ask 'psql -h localhost -d "$DATABASE_URL" -c "drop table t"'
+  assert_reason 'psql "$DATABASE_URL" -c "drop table t"' 'connection $DATABASE_URL'
+  assert_pass 'psql "$DATABASE_URL" -c "select 1"'
+}
+
+@test "psql: every way of naming a server is read" {
+  assert_ask 'psql "service=prod" -c "drop table t"'
+  assert_ask 'psql "hostaddr=10.0.0.5 dbname=x" -c "drop table t"'
+  assert_ask 'psql "host=localhost hostaddr=10.0.0.5" -c "drop table t"'
+  assert_ask 'psql postgres://localhost,prod-db.internal/app -c "drop table t"'
+  assert_ask 'psql "postgresql:///app?host=prod-db.internal" -c "drop table t"'
+  assert_ask 'psql --dbname=postgres://u@prod-db.internal/db -c "drop table t"'
+  assert_ask 'PGHOSTADDR=10.0.0.5 psql -c "drop table t"'
+  assert_ask 'PGHOSTADDR=10.0.0.5 psql -h localhost -c "drop table t"'
+  assert_ask 'export PGHOST=prod-db.internal && psql -c "drop table t"'
+}
+
+@test "mysql/psql: a client inside a local container talks to that container" {
+  assert_pass 'docker exec -i db mysql -e "drop table t"'
+  assert_pass 'docker exec -i db psql -U app -c "drop table t"'
+  assert_ask 'docker exec -i db psql -h prod-db.internal -c "drop table t"'
+  assert_ask 'docker exec -e PGHOST=prod-db.internal db psql -c "drop table t"'
+}
+
+@test "mysql/psql: SQL from a file that cannot be read asks" {
+  mkdir -p "$TEST_CWD/db"
+  printf 'DROP TABLE sessions;\n' > "$TEST_CWD/db/down.sql"
+  printf 'SELECT 1;\n' > "$TEST_CWD/db/look.sql"
+  assert_reason 'cd db && psql -h prod-db.internal -f down.sql' 'SQL DROP'
+  assert_pass 'cd db && psql -h prod-db.internal -f look.sql'
+  assert_ask 'psql -h prod-db.internal -f no-such.sql'
+  assert_ask 'psql -h prod-db.internal -f "$MIGRATION"'
+  assert_ask 'cat no-such.sql | mysql -h prod-db.internal'
+  assert_ask 'curl -s https://wonka.test/x.sql | cat | mysql -h prod-db.internal'
+  assert_pass 'psql -h localhost -f no-such.sql'
+}
+
+@test "mysql: a heredoc that reaches the client through cat" {
+  assert_ask "cat <<'SQL' | mysql -h prod-db.internal
+DROP TABLE sessions;
+SQL"
+  assert_pass "cat <<'SQL' | mysql -h prod-db.internal
+SELECT 1;
+SQL"
 }
 
 @test "psql: a connection URI names the host in the prompt" {
@@ -1211,9 +1335,10 @@ EOF"
   assert_reason 'gunzip -c dump.sql.gz | psql -h prod-db.internal' 'piped SQL'
 }
 
-@test "mysql: a pipe into the local default still passes" {
+@test "mysql: a pipe into a local server still passes" {
   printf 'DROP TABLE sessions;\n' > "$BATS_TEST_TMPDIR/migrate.sql"
-  assert_pass "cat $BATS_TEST_TMPDIR/migrate.sql | mysql"
+  assert_pass "cat $BATS_TEST_TMPDIR/migrate.sql | mysql -h localhost"
+  assert_reason "cat $BATS_TEST_TMPDIR/migrate.sql | mysql" 'SQL DROP (piped from'
 }
 
 @test "mysql: the client's own output being piped somewhere is not a payload" {
