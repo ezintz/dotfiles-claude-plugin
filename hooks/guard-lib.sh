@@ -1368,7 +1368,7 @@ guard_cd() {
 guard_derived_text() {
   local seg="$1" tool="$2" dir="$3" i=0 n t f prog='' progset=0 files=0 valopts spec='' sub=''
   local q qn=0
-  local -a quoted
+  local -a quoted=()
   [ -n "$dir" ] || return 1
   while IFS= read -r q; do
     if [ $qn -eq 0 ]; then seg="$q"; else quoted[$qn]="$q"; fi
@@ -1715,7 +1715,7 @@ guard_cp_overwrites() {
 guard_cp_record() {
   local seg="$1" dir="$2" targets="$3" segs="$4" raw="$5"
   local i=0 n t noalias=0 last='' flags c endopts=0 d dk nops s sp tk key keys dirmode=0
-  local -a ops
+  local -a ops=()
   guard_tokenize "$seg"
   n=${#GUARD_TOKENS[@]}
   while [ $i -lt $n ]; do

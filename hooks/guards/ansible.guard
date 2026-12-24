@@ -69,7 +69,7 @@ guard_classify_extra() {
 # names before falling back to ambient state — a prompt that says "production"
 # when the run targets staging is worse than no prompt at all.
 guard_resolve_target() {
-  local inv hosts limit
+  local inv hosts='' limit
 
   # Repeated -i adds an inventory instead of replacing one.
   guard_flag_values '-i|--inventory|--inventory-file'

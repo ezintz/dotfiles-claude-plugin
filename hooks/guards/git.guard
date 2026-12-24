@@ -128,7 +128,7 @@ git_current_branches() {
 # PATH, so there only a force flag next to a protected branch asks.
 guard_prepare() {
   local i=0 n t sub='' exp hops=0 inline=0 forced=0
-  local -a rest
+  local -a rest=()
   GIT_WORK="$GUARD_SEG_DIR"
   guard_is_remote_wrapper && GIT_WORK=''
   while [ $hops -lt 5 ]; do

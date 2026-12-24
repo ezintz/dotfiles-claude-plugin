@@ -177,14 +177,29 @@ esac
 # spelling it out inline: script files, make recipes, heredocs a shell runs, and
 # whatever a pipeline feeds into a shell. Each block carries a `#guard-src:`
 # marker so a prompt can say where the segment came from.
-GUARD_ALL_SEGMENTS=$(guard_segments "$GUARD_CMD")
-GUARD_ALL_SEGMENTS="$GUARD_ALL_SEGMENTS
+#
+# Each expander runs in a subshell, where dying on an unset variable looks like
+# having found nothing; the word at the end is how to tell the two apart.
+guard_expand() { # <function> [args]…
+  local out
+  out=$("$@"; printf '\n#guard-done')
+  case "$out" in
+    *'#guard-done') GUARD_EXPANDED="$GUARD_EXPANDED
+${out%#guard-done}" ;;
+    *) exit 1 ;;
+  esac
+}
+GUARD_EXPANDED=''
+guard_expand guard_segments "$GUARD_CMD"
+GUARD_ALL_SEGMENTS="${GUARD_EXPANDED#?}"
+GUARD_EXPANDED="$GUARD_ALL_SEGMENTS
 $GUARD_HEREDOC_EXPANSIONS
-$GUARD_HEREDOC_SCRIPTS
-$(guard_script_bodies "$GUARD_ALL_SEGMENTS")
-$(guard_make_recipes "$GUARD_ALL_SEGMENTS")
-$(guard_shell_pipes "$GUARD_PIPE_CMD")
-$(guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS")"
+$GUARD_HEREDOC_SCRIPTS"
+guard_expand guard_script_bodies "$GUARD_ALL_SEGMENTS"
+guard_expand guard_make_recipes "$GUARD_ALL_SEGMENTS"
+guard_expand guard_shell_pipes "$GUARD_PIPE_CMD"
+guard_expand guard_inline_scripts "$GUARD_RAW_CMD" "$GUARD_ALL_SEGMENTS"
+GUARD_ALL_SEGMENTS="$GUARD_EXPANDED"
 
 case "$GUARD_ALL_SEGMENTS" in
   *KUBECONFIG=*|*HELM_KUBE*=*|*PGHOST*=*|*PGSERVICE=*|*MYSQL_HOST=*|*TF_WORKSPACE=*)

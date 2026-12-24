@@ -649,6 +649,15 @@ broken_hook() {
   [ -z "$output" ]
 }
 
+@test "failure: an expander that dies in its subshell asks too" {
+  local payload='{"cwd":"/tmp","tool_input":{"command":"ls"}}'
+  rm -rf "$BATS_TEST_TMPDIR/broken"
+  cp -R "${BATS_TEST_DIRNAME}/../hooks" "$BATS_TEST_TMPDIR/broken"
+  printf 'guard_script_bodies() { : "$GUARD_NO_SUCH_VARIABLE"; }\n' >> "$BATS_TEST_TMPDIR/broken/guard-lib.sh"
+  HOOK="$BATS_TEST_TMPDIR/broken/env-guard.sh"
+  assert_raw_ask "$payload"
+}
+
 @test "failure: running past the time limit asks, before Claude Code gives up" {
   local start=$SECONDS
   mkdir -p "$BATS_TEST_TMPDIR/bin"
