@@ -3,7 +3,7 @@
 # Behaviour tests for the Claude Code env-guard PreToolUse hooks.
 #
 #   brew install bats-core
-#   bats claude/tests/guards.bats
+#   bats tests/guards.bats
 #
 # Every case is a command an agent (Claude Code / CoWork) plausibly runs.
 # `pass` = the hook stays silent and the command falls through to the normal
@@ -1825,6 +1825,12 @@ allowlist() {
   assert_pass 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
   TEST_CWD="$BATS_TEST_TMPDIR/other-project"
   assert_ask 'mysql -h bench-db.internal -e "TRUNCATE TABLE bench_runs"'
+}
+
+@test "allowlist: a connection variable can be allowed by name" {
+  allowlist "$BATS_TEST_TMPDIR/acme-api | psql | connection \$DATABASE_URL* | *"
+  assert_pass 'psql "$DATABASE_URL" -c "drop table t"'
+  assert_ask 'psql "$PROD_URL" -c "drop table t"'
 }
 
 @test "allowlist: a command that names the file asks" {
