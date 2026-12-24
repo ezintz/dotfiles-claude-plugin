@@ -118,18 +118,8 @@ esac
 # The project the command runs in, for guard_allowed. Every hook payload
 # carries it; the fallback is for running this script by hand.
 [ -n "$GUARD_CWD" ] || GUARD_CWD="$PWD"
-# `>|` is a redirect, not a pipe — and under this shell's noclobber it is the
-# only way to overwrite a file, so it is the *idiomatic* form here rather than a
-# curiosity. Everything downstream splits on `|`: segmentation cut `echo … >|
-# deploy.sh` in two, leaving the redirect target as its own segment, so
-# write-then-run stopped pairing and guard_heredoc_consumer read the target as
-# the consumer. Normalized once, here, rather than teaching four readers about
-# it — and behind a glob, so a command without one pays nothing. It cannot be a
-# parameter expansion: `${cmd//>|/>}` is the quadratic bash 3.2 case, 4.8s on a
-# 8 KB payload with a thousand of them.
-case "$GUARD_CMD" in
-  *'>|'*) GUARD_CMD=$(printf '%s' "$GUARD_CMD" | sed 's/>|/>/g') ;;
-esac
+guard_normalize "$GUARD_CMD"
+GUARD_CMD="$GUARD_NORMAL"
 # Pre-strip copy: a profile whose payload IS its heredoc body (mysql/psql SQL,
 # not YAML/values data) reconstructs it from this via guard_heredoc_body_for.
 GUARD_RAW_CMD="$GUARD_CMD"
